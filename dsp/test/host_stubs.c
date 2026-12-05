@@ -7,3 +7,22 @@ bool sct_voc_decode(int rate, const uint8_t *bits, int nbits, int16_t pcm[160]) 
 bool sct_async_busy(void) { return false; }
 bool sct_async_encode(int rate, const int16_t pcm[160], sct_async_cb cb) { (void)rate; (void)pcm; (void)cb; return false; }
 bool sct_async_decode(int rate, const uint8_t *bits, int nbits, sct_async_cb cb) { (void)rate; (void)bits; (void)nbits; (void)cb; return false; }
+/* SCT3288 session API (hal/voc_sct.c) and app hooks the newer glue / voice.c call: no chip on the host */
+#include "voc_sct.h"
+volatile uint8_t g_sct_force, g_sct_tap;
+void sct_set_sinks(sct_chan_cb chan, sct_pcm_cb pcm) { (void)chan; (void)pcm; }
+void sct_poll(void) { }
+bool sct_chip_ok(void) { return false; }
+bool sct_can(sct_sess_t s) { (void)s; return false; }
+void sct_session(sct_sess_t s) { (void)s; }
+sct_sess_t sct_session_now(void) { return SCT_OFF; }
+bool sct_want_chan(void) { return false; }
+bool sct_put_chan(const uint8_t d[36]) { (void)d; return false; }
+bool sct_want_pcm(void) { return false; }
+bool sct_put_pcm(const int16_t pcm[160]) { (void)pcm; return false; }
+bool sct_raw49(void) { return false; }
+void sct_note_format(int fec_errs, const uint8_t f[9]) { (void)fec_errs; (void)f; }
+bool sct_ext_available(void) { return false; }
+uint8_t stockdlg_alias_format(void) { return 0; }
+bool dmr_tx_emergency(void) { return false; }
+void dmr_rx_emergency(uint32_t src, uint32_t dst) { (void)src; (void)dst; }

@@ -1,4 +1,4 @@
-/* NXDN air interface (NXDN TS 1-A v1.3 common air interface; TS 1-E v1.1 Type-D RTCH2/SCCH).
+/* NXDN air interface (NXDN TS 1-A v1.3 common air interface; TS 1-E v1.1 Type-D RTCH2/SCCH, TS 1-F Type-D SU).
  *
  * Input: hard dibits (01=+3 00=+1 10=-1 11=-3), 2400 sym/s (4800 bps) or 4800 sym/s (9600 bps);
  * the framing is the same 384-bit / 192-symbol frame at both rates.
@@ -245,5 +245,103 @@ void nxt_on_rx(nxt_t *t, const nxdn_event_t *ev);
 void nxt_tick(nxt_t *t, uint32_t now_ms);
 bool nxt_request_group_call(nxt_t *t, uint16_t group);
 bool nxt_register(nxt_t *t);
+
+
+/* ---------------- Type-D (distributed trunking), TS 1-E 6.5 / TS 1-F, SU side ----------------
+ * No control channel: every SU idles on its Home Repeater. The 25-bit SCCH of each RTCH2 frame carries one of
+ * INFO1..INFO4 (= the structure value 3..0; a single SCCH outside a superframe is INFO4). All four share one layout:
+ *   octet 0: structure (2) | area (1) | f5 (5: Repeater in Use / Go to Repeater / Free Repeater 1 / Repeater No. 1)
+ *   octet 1-2: p5 (5: Home Repeater / Prefix, or Free Repeater 2) | id (11: unit / group / special ID)
+ *   octet 3 bit 7: G/U (0 group, 1 unit)
+ * INFO1 puts call option (3) in the low id bits of octet 1 and cipher (2) / key id (6) in octet 2.
+ * Unit / group IDs on Type-D are 11 bits under a 5-bit Home Repeater / Prefix; the call messages (VCALL, CALL_REQ,
+ * TX_REL, ...) keep the TS 1-A octet positions, so their 16-bit "src" / "dst" = prefix << 11 | id. */
+enum { NXD_INFO4 = 0, NXD_INFO3 = 1, NXD_INFO2 = 2, NXD_INFO1 = 3 };       /* = SCCH structure field */
+#define NXD_ID_SITE   2041u
+#define NXD_ID_PSTN   2042u
+#define NXD_ID_FREE   2044u
+#define NXD_ID_HALT   2045u
+#define NXD_ID_IDLE   2046u
+#define NXD_ID_ALL    2047u
+#define NXD_RPT_REG   0u        /* Go to Repeater 0 with G/U = 1: REG_COMM */
+#define NXD_RPT_EOT   31u       /* Repeater in Use / Go to Repeater 31: end of transmission */
+enum { NXD_MSG_CALL_REQ = 0x00, NXD_MSG_CALL_RESP = 0x00, NXD_MSG_CALL_CONN_RESP = 0x06 };
+
+typedef struct { uint8_t structure, area, f5, p5, gu; uint16_t id; } nxdn_scch_t;
+void nxdn_scch_unpack(const uint8_t info[4], nxdn_scch_t *s);
+void nxdn_scch_pack(const nxdn_scch_t *s, uint8_t info[4]);
+static inline uint16_t nxd_pid(uint8_t prefix, uint16_t id) { return (uint16_t)(((prefix & 31u) << 11) | (id & 0x7FFu)); }
+static inline uint8_t  nxd_prefix(uint16_t pid) { return (uint8_t)(pid >> 11); }
+static inline uint16_t nxd_id(uint16_t pid) { return (uint16_t)(pid & 0x7FFu); }
+
+/* LICH of an RTCH2 frame (TS 1-E 5.2): usc NXDN_USC_* (0 non-superframe FACCH1, 1 UDCH2/FACCH3, 2 superframe VCH,
+ * 3 superframe idle), steal NXDN_STEAL_*, dir 0 = inbound (SU), 1 = outbound (TR) */
+uint8_t nxdn_lich_rtch2(uint8_t usc, uint8_t steal, uint8_t dir);
+/* LICH of a Type-C traffic channel (RTCH) frame / inbound control channel (RCCH Long/Short CAC) */
+uint8_t nxdn_lich_rtch(bool superframe, uint8_t steal, uint8_t dir);
+uint8_t nxdn_lich_rcch_in(bool short_cac);
+/* RTCH2 frame with EHR (efr false: 4 x 72-bit VCH) or EFR (2 x 144-bit VCH) voice */
+void nxdn_tx_typed_frame(uint8_t lich7, const uint8_t scch_info[4], const uint8_t *facch1_first,
+                         const uint8_t *facch1_second, const uint8_t *vch, bool efr, uint8_t out[NXDN_FRAME_DIBITS]);
+
+/* SU state machine. The platform maps repeater numbers 1..30 to frequencies (tune callback) and transmits the
+ * frames the SU asks for (tx callback). */
+typedef enum { NXD_OFF, NXD_HUNT, NXD_IDLE, NXD_RX, NXD_REQ, NXD_TX } nxd_state_t;
+typedef enum { NXD_EV_HUNT, NXD_EV_SITE, NXD_EV_IDLE, NXD_EV_GOTO, NXD_EV_RETURN, NXD_EV_REQ, NXD_EV_GRANT,
+               NXD_EV_QUEUED, NXD_EV_REJECT, NXD_EV_NO_ANSWER, NXD_EV_ALL_BUSY } nxd_ev_type_t;
+typedef struct { nxd_ev_type_t type; uint8_t rpt; uint16_t src, dst; bool group; uint8_t cause; } nxd_event_t;
+
+#define NXD_MAX_GROUPS 16
+typedef struct {
+    uint8_t  home;                    /* Home Repeater 1..30 */
+    uint8_t  prefix;                  /* own Home Repeater / Prefix in the IDs (single site: = home; 0 = home) */
+    uint16_t unit_id;                 /* 1..2000 */
+    uint16_t groups[NXD_MAX_GROUPS];  /* 11-bit group IDs (prefix = own prefix), 2047 = all */
+    uint8_t  n_groups;
+    uint8_t  n_rpt;                   /* repeaters at the site (free / go-to numbers above are ignored) */
+    uint8_t  site_code;               /* 0 = any (single site) */
+    uint8_t  area;
+    uint16_t hunt_ms, ack_ms, hang_ms;   /* defaults 3000 (Tr_site + 1 s), 1000 (Ts_ack), 1500 */
+    uint8_t  retries;                 /* Ns_ret, default 3 */
+} nxd_cfg_t;
+typedef struct {
+    void (*tune)(void *user, uint8_t rpt);
+    /* send the link request: FACCH1 CALL_REQ (both halves) with this inbound SCCH, on repeater rpt */
+    void (*tx_req)(void *user, uint8_t rpt, const uint8_t msg[10], const uint8_t scch[4]);
+    void (*event)(void *user, const nxd_event_t *ev);
+    void *user;
+} nxd_cb_t;
+typedef struct {
+    nxd_cfg_t cfg;
+    nxd_cb_t cb;
+    nxd_state_t state;
+    uint8_t rpt;                      /* repeater the receiver is on */
+    uint8_t free1, free2;             /* last free repeater numbers heard (0 = all busy / unknown) */
+    uint8_t site_code, site_type;
+    bool    home_busy, site_ok;
+    uint32_t now, t0, last_rx, last_home;
+    /* own request */
+    uint16_t req_dst;
+    bool    req_group;
+    uint8_t req_rpt, req_tries;
+    uint8_t req_msg[10];
+    /* call being received / sent */
+    uint16_t src, dst;
+    bool    group;
+} nxd_t;
+void nxd_init(nxd_t *t, const nxd_cfg_t *cfg, const nxd_cb_t *cb);
+void nxd_start(nxd_t *t);                      /* tune the Home Repeater, hunt */
+void nxd_on_rx(nxd_t *t, const nxdn_event_t *ev);
+void nxd_tick(nxd_t *t, uint32_t now_ms);
+/* PTT: ask for a repeater (Home Repeater when it is idle, else the last free repeater) and send CALL_REQ;
+ * false = no repeater free / not on the site. NXD_EV_GRANT (CALL_RESP for us) = start the voice call. */
+bool nxd_request(nxd_t *t, uint16_t dst, bool group);
+void nxd_tx_done(nxd_t *t);                    /* own transmission ended (after TX_REL / EOT): back to the home */
+/* inbound SCCH of the own call: structure NXD_INFO1..4, eot = Repeater in Use 31 */
+void nxd_ism(const nxd_t *t, unsigned structure, bool eot, uint8_t cipher, uint8_t key_id, uint8_t info[4]);
+uint16_t nxd_own_pid(const nxd_t *t);
+/* Type-D call messages (FACCH1, 10 octets): CALL_REQ (inbound) / CALL_RESP (outbound, free repeater) */
+unsigned nxd_build_call(uint8_t m[10], uint8_t type, uint8_t call_type, uint16_t src_pid, uint16_t dst_pid,
+                        uint8_t free_rpt);
 
 #endif

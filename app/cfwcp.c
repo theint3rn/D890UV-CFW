@@ -168,6 +168,10 @@ bool cfwcp_channel(int i, channel_t *c)
     case CFW_MODE_YSF:
         c->dgid = r->m.ysf.dgid;
         break;
+    case CFW_MODE_M17:                   /* channels.h: dst in ur..rpt1[0] (9 chars), CAN in ran */
+        c->ran = r->m.m17.can > 16 ? 16 : r->m.m17.can;
+        copy_str(c->ur, r->m.m17.dst, 9);
+        break;
     default:
         break;
     }
@@ -183,6 +187,16 @@ bool cfwcp_channel(int i, channel_t *c)
             c->color_code = t->nac_cc & 0x0F;
         } else if((t->type == 3 || t->type == 4) && t->nac_cc) {   /* NXDN Type-C / Type-D: system RAN */
             c->ran = t->nac_cc & 0x3F;
+        }
+        c->trunksys = (uint16_t)(ts + 1u);
+        if(c->mode == CFW_MODE_NXDN && (t->type == 3 || t->type == 4)) {
+            c->nxdn_sys = (uint8_t)(t->type - 2u);              /* 1 Type-C, 2 Type-D */
+            c->nxdn_home = (uint8_t)(t->reserved >> 8);         /* Type-D: Home Repeater (CODEPLUG.md "rfss") */
+            c->nxdn_site = (uint8_t)t->reserved;                /* Type-D: site code, 0 = any */
+            if(c->nxdn_sys == 2 && (!c->nxdn_home || c->nxdn_home > 30)) { c->nxdn_home = 1; }
+            if(c->nxdn_sys == 2 && !c->rx_hz && c->nxdn_home <= t->cc_count && t->cc_first + c->nxdn_home - 1u < s_np32) {
+                c->rx_hz = s_p32[t->cc_first + c->nxdn_home - 1u];   /* the Home Repeater */
+            }
         }
         if(!c->rx_hz && t->cc_count && t->cc_first < s_np32) { c->rx_hz = s_p32[t->cc_first]; }
     }
@@ -205,6 +219,13 @@ bool cfwcp_channel(int i, channel_t *c)
     }
     channel_mode_defaults(c);
     return true;
+}
+
+const cp_m17_t *cfwcp_m17(void)
+{
+    uint32_t n = 0;
+    const cp_m17_t *m = cfwcp_section(CP_SEC_M17, sizeof(cp_m17_t), &n);
+    return m && n ? m : NULL;
 }
 
 const cp_chext_t *cfwcp_chext(int ch)
@@ -511,6 +532,19 @@ const cp_key_t *cfwcp_key(int i)
     return stockcp_key(i - (int)s_nkey);
 }
 
+const cp_trunksys_t *cfwcp_trunksys(int i, const uint32_t **cc, int *ncc)
+{
+    if(cc) { *cc = NULL; }
+    if(ncc) { *ncc = 0; }
+    if(!cfwcp_valid() || i < 0 || (uint32_t)i >= s_nts) { return NULL; }
+    const cp_trunksys_t *t = &s_ts[i];
+    if(t->cc_count && t->cc_first < s_np32 && t->cc_first + t->cc_count <= s_np32) {
+        if(cc) { *cc = &s_p32[t->cc_first]; }
+        if(ncc) { *ncc = t->cc_count; }
+    }
+    return t;
+}
+
 int cfwcp_bandplans(int ts, const cp_bandplan_t **out, int max)
 {
     int n = 0;
@@ -565,7 +599,7 @@ static void program_qw(uint32_t addr, const uint32_t w[4])
     cfw_flash_program16(addr, w);
 }
 #elif !defined(CFW_HW_NO_SAVE)
-static void lock(void) { FLASH_NSCR = 1u << 31; }
+static void lock(void) { FLASH_NSCR = 1u << 31; icache_invalidate(); }   /* the ICACHE does not see flash writes */
 static void wait_idle(void)
 {
     for(uint32_t n = 0; n < 1000000u && (FLASH_NSSR & (1u << 16)); n++) { wdg_refresh(); }   /* BSY (F3: erase is long) */

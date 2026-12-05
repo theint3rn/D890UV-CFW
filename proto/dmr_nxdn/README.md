@@ -15,6 +15,7 @@ dmr/      dmr.h  dmr_burst.c dmr_lc.c dmr_rx.c dmr_tx.c        layers 1-3, Tier 
           dmr_link.c                                           link modes (direct/TDMA direct/repeater/BS), talkspurt TX, RC
 nxdn/     nxdn.h nxdn_ch.c nxdn_msg.c nxdn_rx.c nxdn_tx.c      CAI layers 1-3 (4800/9600, EHR/EFR, Type-D RTCH2)
           nxdn_trunk.c                                         Type-C subscriber trunking
+          nxdn_typed.c                                         Type-D SCCH messages + subscriber (TS 1-E / 1-F)
           nxdn_crypt.h nxdn_crypt.c                            TS 1-D scramble / DES / AES encryption
 tests/    host tests (make test)
 ```
@@ -156,7 +157,9 @@ LCs are delivered raw, so a separate module can add those systems without touchi
 | 6.3 | SR: structure + RAN, RAN filter | done | |
 | 6.4 | VCALL, VCALL_IV, TX_REL(_EX), IDLE, DISC; VCALL_REQ/RESP, VCALL_ASSGN(_DUP), SITE_INFO, CCH_INFO, REG_REQ/RESP, GRP_REG | part | fields used by the call/trunking logic; everything also delivered raw |
 | 7 | VCH: EHR 72 / EFR 144 bits | done | opaque to the vocoder; FEC 49<->72 and 88<->144 in common/ambe_fec.c, bit exact vs 7.2.1 / 7.2.2 patterns |
-| TS 1-E 4.5.1.1, 5.2, 6.3 | Type-D RTCH2: SCCH (CRC-7), INFO1-4 structure, VCH, FACCH1 | part | UDCH2/FACCH3 and the Type-D site/free-repeater logic (TS 1-F) not done |
+| TS 1-E 4.5.1.1, 5.2, 6.3 | Type-D RTCH2: SCCH (CRC-7), INFO1-4 structure, VCH (EHR and EFR), FACCH1; LICH 5.2-2 builders | done | UDCH2/FACCH3 not decoded |
+| TS 1-E 6.5, 6.6.3-6.6.11 | SCCH ISM / OSM INFO1..4: area, Repeater in Use / Go to Repeater (0 REG_COMM, 31 EOT), Home Repeater / Prefix (5) + unit / group ID (11), G/U, Free Repeater 1/2, special IDs 2041 site / 2044 free / 2045 halt / 2046 idle / 2047 all | done | `nxdn_scch_pack/unpack`, figures 6.5-1..6.5-10 |
+| TS 1-E 6.4.1.17-19 | CALL_REQ / CALL_RESP / CALL_CONN_RESP (FACCH1, prefix-id octets 3-6, free repeater octet 2) | done | System ID option not sent |
 | 5.6 | inbound collision control (E field) / random access timing | - | requests are sent in the next inbound frame, 3 tries |
 
 ### NXDN Type-C trunking (SU), TS 1-A 2.2 / TS 1-C
@@ -165,6 +168,25 @@ Hunt over control channels, camp on any valid outbound CAC with the right RAN, S
 REG_REQ then GRP_REG_REQ, VCALL_ASSGN(_DUP) for wanted groups / own unit / own request -> traffic
 channel, return on DISC, hang timeout or loss; VCALL_REQ for PTT. Composite control channel,
 roaming between systems, data calls, status, short data: not done.
+Fixed 2026-12-04: the dual message format is SR structure bit 0 (SR bit 6, TS 1-A table 6.3-1); the code tested
+SR bit 0 = the RAN's low bit, so on odd RANs a single 144-bit CAC message (SITE_INFO) was split in two and lost.
+Traffic-channel activity now counts only RTCH / RDCH frames (a control channel on the same frequency is not the call).
+
+### NXDN Type-D trunking (SU), TS 1-E 6.5 / TS 1-F 5-8 (`nxd_*`, 2026-12-04)
+
+No control channel; the SU idles on its Home Repeater (`tune` callback maps repeater numbers 1..30 to frequencies).
+Outbound SCCH: idle repeater message (2046), site ID (2041, site code check), free repeater (2044, INFO1, INFO3),
+busy INFO4 / INFO2 with Go to Repeater -> follow when the destination is a wanted group (own prefix, or 2047) or the
+own prefix-unit; back home on EOT (Go to Repeater 31), silence (hang) or sync loss. PTT (`nxd_request`): CALL_REQ
+(FACCH1 both halves, inbound SCCH INFO4 Repeater in Use) on the Home Repeater when it is idle, else on the last free
+repeater (TS 1-F 8.2.1); CALL_RESP for us = go ahead, CALL_CONN_RESP queued (cause 0x3x: wait Ts_ack again) or
+rejected; no answer within Ts_ack (1 s) Ns_ret (3) times = back home. `nxd_ism()` gives the inbound SCCH of the own
+call (INFO4/2 destination, INFO3 source, INFO1 pass character 31 + cipher / key, EOT in the last frame).
+Not done: Multi Trunked System (prefix per site, Collect Repeater roaming, registration REG_COMM), Message Trunking
+hold time, data / status / short data, authentication, System ID option in CALL_REQ.
+Spec reading (no capture checked): the SCCH bit layout of figures 6.5-4..6.5-10 is read so that every INFO carries
+5 bits (f5) + 5 bits (p5) + 11-bit ID + G/U at the same positions; the site ID message's site type + site code then
+fill f5 + p5 (2 + 3 + 5 bits). Cause octet types (0x1x normal, 0x3x queue) are read from TS 1-E 9.5.2.
 
 ## Test vectors and licences
 

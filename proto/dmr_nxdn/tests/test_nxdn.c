@@ -289,6 +289,212 @@ static void test_trunk(void)
     CHECK_EQ(r.ch, 202);
 }
 
+
+/* ---------------- Type-D SU (TS 1-E 6.5, TS 1-F) ---------------- */
+typedef struct { uint8_t rpt; int tunes; int nreq; uint8_t req_rpt; uint8_t req_msg[10], req_scch[4]; int ev[12]; nxd_event_t last[12]; } drec_t;
+static void d_tune(void *u, uint8_t r) { drec_t *d = u; d->rpt = r; d->tunes++; }
+static void d_tx(void *u, uint8_t r, const uint8_t m[10], const uint8_t sc[4]) { drec_t *d = u; d->nreq++; d->req_rpt = r; memcpy(d->req_msg, m, 10); memcpy(d->req_scch, sc, 4); }
+static void d_ev(void *u, const nxd_event_t *e) { drec_t *d = u; d->ev[e->type]++; d->last[e->type] = *e; }
+static nxd_t *g_nxd;
+static nrec_t g_dr;
+static void typed_rx_event(void *u, const nxdn_event_t *ev) { on_event(&g_dr, ev); (void)u; nxd_on_rx(g_nxd, ev); }
+static void typed_rx_voice(void *u, const uint8_t *f, unsigned n, uint8_t p, uint8_t c) { (void)u; on_voice(&g_dr, f, n, p, c); }
+
+static void scch_mk(uint8_t st, uint8_t f5, uint8_t p5, uint16_t id, uint8_t gu, uint8_t info[4])
+{
+    nxdn_scch_t s = { st, 0, f5, p5, gu, id };
+    nxdn_scch_pack(&s, info);
+}
+
+/* one outbound RTCH2 frame into the receiver: link frame (FACCH1 both halves, single SCCH) or voice superframe */
+static void d_frame(nxdn_rx_t *rx, const uint8_t scch[4], const uint8_t *facch, bool voice, bool efr)
+{
+    uint8_t frame[NXDN_FRAME_DIBITS], vch[36];
+    for (int i = 0; i < 36; i++) vch[i] = (uint8_t)(i * 7 + 1);
+    if (voice) nxdn_tx_typed_frame(nxdn_lich_rtch2(NXDN_USC_SACCH_SS, NXDN_STEAL_NONE, 1), scch, NULL, NULL, vch, efr, frame);
+    else nxdn_tx_typed_frame(nxdn_lich_rtch2(NXDN_USC_SACCH_NS, NXDN_STEAL_BOTH, 1), scch, facch, facch, NULL, efr, frame);
+    nxdn_rx_dibits(rx, frame, sizeof frame);
+    tnow += efr ? 40u : 80u;
+    nxd_tick(g_nxd, tnow);
+}
+
+static void test_typed_su(bool efr)
+{
+    /* SCCH layout: idle repeater message (figure 6.5-5) and the busy message (6.5-4) */
+    uint8_t info[4];
+    nxdn_scch_t sc;
+    scch_mk(NXD_INFO4, 3, 4, NXD_ID_IDLE, 0, info);
+    CHECK_EQ(info[0], 0x03); CHECK_EQ(info[1], (4 << 3) | (2046 >> 8)); CHECK_EQ(info[2], 2046 & 0xFF); CHECK_EQ(info[3], 0);
+    scch_mk(NXD_INFO2, 7, 3, 100, 1, info);
+    nxdn_scch_unpack(info, &sc);
+    CHECK_EQ(sc.structure, NXD_INFO2); CHECK_EQ(sc.f5, 7); CHECK_EQ(sc.p5, 3); CHECK_EQ(sc.id, 100); CHECK_EQ(sc.gu, 1);
+    CHECK_EQ(nxd_pid(3, 100), (3 << 11) | 100);
+
+    drec_t d;
+    memset(&d, 0, sizeof d);
+    memset(&g_dr, 0, sizeof g_dr);
+    nxd_cfg_t cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.home = 3; cfg.unit_id = 21; cfg.groups[0] = 100; cfg.n_groups = 1; cfg.n_rpt = 8;
+    nxd_cb_t cb = { d_tune, d_tx, d_ev, &d };
+    nxd_t t;
+    g_nxd = &t;
+    nxd_init(&t, &cfg, &cb);
+    tnow = 0;
+    nxd_start(&t);
+    CHECK_EQ(d.rpt, 3); CHECK_EQ(t.state, NXD_HUNT);
+
+    nxdn_rx_t rx;
+    nxdn_rx_cfg_t rc = { 2, efr, true, -1 };
+    nxdn_cb_t rcb = { typed_rx_voice, typed_rx_event, NULL };
+    nxdn_rx_init(&rx, &rc, &rcb);
+    uint8_t noise[200];
+    for (int i = 0; i < 200; i++) noise[i] = (uint8_t)(trand() & 3u);
+    nxdn_rx_dibits(&rx, noise, 200);
+
+    /* home repeater idle: idle message + TX_REL (8.3.3) */
+    uint8_t rel[10], idle[4], m[10];
+    memset(rel, 0, sizeof rel);
+    nxd_build_call(rel, NXDN_MSG_TX_REL, NXDN_CALL_UNSPEC, 0, 0, 5);
+    scch_mk(NXD_INFO4, 3, 0, NXD_ID_IDLE, 0, idle);
+    for (int i = 0; i < 3; i++) d_frame(&rx, idle, rel, false, efr);
+    CHECK_EQ(t.state, NXD_IDLE);
+    CHECK_EQ(d.ev[NXD_EV_IDLE], 1);
+    CHECK_EQ(t.free1, 5);
+
+    /* other group on repeater 6: stays home; own group 100 -> Go to Repeater 6 */
+    uint8_t busy[4];
+    scch_mk(NXD_INFO4, 6, 3, 222, 0, busy);
+    for (int i = 0; i < 2; i++) d_frame(&rx, busy, rel, false, efr);
+    CHECK_EQ(d.ev[NXD_EV_GOTO], 0); CHECK_EQ(d.rpt, 3);
+    scch_mk(NXD_INFO4, 6, 3, 100, 0, busy);
+    d_frame(&rx, busy, rel, false, efr);
+    CHECK_EQ(d.ev[NXD_EV_GOTO], 1); CHECK_EQ(d.rpt, 6); CHECK_EQ(t.state, NXD_RX);
+    /* the call on repeater 6: VCALL header, voice superframes INFO1..INFO4, then EOT */
+    uint8_t vcall[10];
+    nxd_build_call(vcall, NXDN_MSG_VCALL, NXDN_CALL_CONFERENCE, nxd_pid(3, 55), nxd_pid(3, 100), 0);
+    scch_mk(NXD_INFO4, 6, 3, 100, 0, busy);
+    d_frame(&rx, busy, vcall, false, efr);
+    for (int k = 0; k < 8; k++) {
+        unsigned st = 3u - (unsigned)(k & 3);
+        uint8_t sc4[4];
+        if (st == NXD_INFO1) scch_mk(NXD_INFO1, 7, 8, 0, 0, sc4);
+        else if (st == NXD_INFO3) scch_mk(NXD_INFO3, 7, 3, 55, 0, sc4);
+        else scch_mk((uint8_t)st, 6, 3, 100, 0, sc4);
+        d_frame(&rx, sc4, NULL, true, efr);
+    }
+    CHECK_EQ(g_dr.ev[NXDN_EV_VOICE_START], 1);
+    CHECK_EQ(g_dr.last[NXDN_EV_VOICE_START].call.src, nxd_pid(3, 55));
+    CHECK_EQ(g_dr.nframes, efr ? 16 : 32);
+    CHECK_EQ(g_dr.fbits[0], efr ? 144u : 72u);
+    CHECK_EQ(t.free1, 7); CHECK_EQ(t.free2, 8);
+    scch_mk(NXD_INFO4, NXD_RPT_EOT, 3, 100, 0, busy);
+    nxd_build_call(m, NXDN_MSG_TX_REL, NXDN_CALL_CONFERENCE, nxd_pid(3, 55), nxd_pid(3, 100), 7);
+    d_frame(&rx, busy, m, false, efr);
+    CHECK_EQ(d.ev[NXD_EV_RETURN], 1); CHECK_EQ(d.rpt, 3); CHECK_EQ(t.state, NXD_IDLE);
+
+    /* PTT on an idle home repeater: CALL_REQ there (8.2.1), CALL_RESP for us = go ahead */
+    for (int i = 0; i < 2; i++) d_frame(&rx, idle, rel, false, efr);
+    CHECK(nxd_request(&t, 100, true));
+    CHECK_EQ(d.nreq, 1); CHECK_EQ(d.req_rpt, 3); CHECK_EQ(d.req_msg[0] & 0x3F, NXD_MSG_CALL_REQ);
+    CHECK_EQ((d.req_msg[3] << 8) | d.req_msg[4], nxd_pid(3, 21));
+    CHECK_EQ((d.req_msg[5] << 8) | d.req_msg[6], nxd_pid(3, 100));
+    nxdn_scch_unpack(d.req_scch, &sc);
+    CHECK_EQ(sc.structure, NXD_INFO4); CHECK_EQ(sc.f5, 3); CHECK_EQ(sc.p5, 3); CHECK_EQ(sc.id, 100); CHECK_EQ(sc.gu, 0);
+    uint8_t resp[10], go[4];
+    nxd_build_call(resp, NXD_MSG_CALL_RESP, NXDN_CALL_CONFERENCE, nxd_pid(3, 21), nxd_pid(3, 100), 4);
+    scch_mk(NXD_INFO4, 3, 3, 100, 0, go);
+    d_frame(&rx, go, resp, false, efr);
+    CHECK_EQ(d.ev[NXD_EV_GRANT], 1); CHECK_EQ(t.state, NXD_TX); CHECK_EQ(t.free1, 4);
+    /* own inbound frames decode: INFO3 source, INFO1 cipher, EOT */
+    nxd_ism(&t, NXD_INFO3, false, 0, 0, info); nxdn_scch_unpack(info, &sc);
+    CHECK_EQ(sc.f5, 3); CHECK_EQ(nxd_pid(sc.p5, sc.id), nxd_pid(3, 21));
+    nxd_ism(&t, NXD_INFO1, true, 2, 9, info); nxdn_scch_unpack(info, &sc);
+    CHECK_EQ(sc.f5, NXD_RPT_EOT); CHECK_EQ(sc.p5, 31); CHECK_EQ(sc.id, (2 << 6) | 9);
+    nxd_tx_done(&t);
+    CHECK_EQ(t.state, NXD_IDLE); CHECK_EQ(d.rpt, 3);
+
+    /* home busy: request goes to the free repeater; no answer -> Ns_ret tries, then home */
+    scch_mk(NXD_INFO4, 2, 3, 333, 0, busy);
+    d_frame(&rx, busy, rel, false, efr);
+    scch_mk(NXD_INFO1, 4, 0, 0, 0, info);
+    d_frame(&rx, info, rel, false, efr);
+    CHECK(t.home_busy);
+    CHECK(nxd_request(&t, 100, true));
+    CHECK_EQ(d.req_rpt, 4); CHECK_EQ(d.rpt, 4);
+    for (int i = 0; i < 40 && t.state == NXD_REQ; i++) { tnow += 80; nxd_tick(&t, tnow); }
+    CHECK_EQ(d.nreq, 2 + 2);
+    CHECK_EQ(d.ev[NXD_EV_NO_ANSWER], 1); CHECK_EQ(d.rpt, 3); CHECK_EQ(t.state, NXD_IDLE);
+    /* rejected request (CALL_CONN_RESP, cause "called group is not permitted") */
+    t.home_busy = false;
+    CHECK(nxd_request(&t, 100, true));
+    nxd_build_call(resp, NXD_MSG_CALL_CONN_RESP, NXDN_CALL_CONFERENCE, nxd_pid(3, 21), nxd_pid(3, 100), 0);
+    resp[7] = 0x11;
+    d_frame(&rx, go, resp, false, efr);
+    CHECK_EQ(d.ev[NXD_EV_REJECT], 1); CHECK_EQ(t.state, NXD_IDLE);
+    /* all busy: no free repeater known */
+    t.home_busy = true; t.free1 = t.free2 = 0;
+    CHECK(!nxd_request(&t, 100, true));
+    CHECK_EQ(d.ev[NXD_EV_ALL_BUSY], 1);
+
+    /* the SU's own inbound link frame (CALL_REQ) decodes as such */
+    nrec_t r2;
+    memset(&r2, 0, sizeof r2);
+    nxdn_rx_t rx2;
+    nxdn_cb_t cb2 = { on_voice, on_event, &r2 };
+    nxdn_rx_init(&rx2, &rc, &cb2);
+    uint8_t frame[NXDN_FRAME_DIBITS];
+    nxdn_rx_dibits(&rx2, noise, 200);
+    nxdn_tx_typed_frame(nxdn_lich_rtch2(NXDN_USC_SACCH_NS, NXDN_STEAL_BOTH, 0), d.req_scch, d.req_msg, d.req_msg, NULL, efr, frame);
+    nxdn_rx_dibits(&rx2, frame, sizeof frame);
+    nxdn_rx_dibits(&rx2, frame, sizeof frame);
+    nxdn_rx_dibits(&rx2, noise, 200);
+    CHECK(r2.ev[NXDN_EV_FACCH1] >= 1);
+    CHECK(!memcmp(r2.lastdata[NXDN_EV_FACCH1], d.req_msg, 7));
+    CHECK_EQ(r2.last[NXDN_EV_FACCH1].lich.dir, 0);
+}
+
+/* Type-C: dual message CAC (SR structure bit 0 set): both 72-bit messages are acted on; odd RAN, single format */
+static void test_trunk_dual(void)
+{
+    trec_t r;
+    memset(&r, 0, sizeof r);
+    nxt_cfg_t cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.unit_id = 77; cfg.groups[0] = 9; cfg.n_groups = 1; cfg.hunt[0] = 5; cfg.n_hunt = 1; cfg.ran = 3;
+    nxt_cb_t cb = { t_tune, t_tx, t_ev, &r };
+    nxt_t t;
+    g_nxt = &t;
+    nxt_init(&t, &cfg, &cb);
+    tnow = 0;
+    nxt_start(&t);
+    nxdn_rx_t rx;
+    nxdn_rx_cfg_t rcfg = { 2, false, false, -1 };
+    nxdn_cb_t rcb = { NULL, trunk_rx_event, NULL };
+    nxdn_rx_init(&rx, &rcfg, &rcb);
+    nxdn_site_info_t si;
+    memset(&si, 0, sizeof si);
+    si.loc = (0u << 22) | (12u << 12) | 3u; si.cc1 = 5;
+    uint8_t m[18], frame[NXDN_FRAME_DIBITS], info[19];
+    nxdn_msg_build_site_info(m, &si);
+    for (int i = 0; i < 3; i++) {                  /* single message format, odd RAN 3: SITE_INFO is parsed */
+        memset(info, 0, sizeof info);
+        info[0] = 0x80u | 3u; memcpy(info + 1, m, 18);
+        nxdn_tx_cac_frame(0x01, info, frame);
+        nxdn_rx_dibits(&rx, frame, sizeof frame);
+        tnow += 80; nxt_tick(&t, tnow);
+    }
+    CHECK(t.site_valid); CHECK_EQ(t.site.lid.system, 12); CHECK_EQ(t.site.cc1, 5);
+    uint8_t a1[9], a2[9];
+    nxdn_msg_build_assgn(a1, NXDN_CALL_CONFERENCE, 600, 8, 40);   /* group 8: not ours */
+    nxdn_msg_build_assgn(a2, NXDN_CALL_CONFERENCE, 601, 9, 41);   /* group 9: ours, second half */
+    memset(info, 0, sizeof info);
+    info[0] = 0xC0u | 3u; memcpy(info + 1, a1, 9); memcpy(info + 10, a2, 9);
+    nxdn_tx_cac_frame(0x01, info, frame);
+    nxdn_rx_dibits(&rx, frame, sizeof frame);
+    CHECK_EQ(r.ev[NXT_EV_GRANT], 1); CHECK_EQ(r.ch, 41); CHECK_EQ(r.last[NXT_EV_GRANT].call.src, 601);
+}
+
 void test_nxdn(void)
 {
     test_l1();
@@ -296,4 +502,7 @@ void test_nxdn(void)
     test_conventional_call(true);
     test_type_d();
     test_trunk();
+    test_trunk_dual();
+    test_typed_su(false);
+    test_typed_su(true);
 }

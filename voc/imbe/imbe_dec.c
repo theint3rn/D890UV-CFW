@@ -23,6 +23,7 @@
  * phasor oscillators instead of per-sample cosf, FFT noise for unvoiced bands).
  */
 #include "imbe.h"
+#include "imbe_order.h"
 #include "imbe_tables.h"
 #include <math.h>
 #include <string.h>
@@ -66,8 +67,10 @@ int imbe_unpack(const uint8_t bits[IMBE_BYTES], const imbe_params_t *prev, imbe_
     /* b_m values (m = 1 .. L+1) from the 79 prioritised info bits */
     uint16_t bm[IMBE_MAXL + 3];
     memset(bm, 0, sizeof bm);
+    uint8_t om[79], ob[79];
+    imbe_bit_order(L9, om, ob);
     for (unsigned i = 0; i < 79; i++)
-        if (bit_at(bits, 6 + i)) bm[imbe_bo_m[L9][i]] |= (uint16_t)(1u << imbe_bo_b[L9][i]);
+        if (bit_at(bits, 6 + i)) bm[om[i]] |= (uint16_t)(1u << ob[i]);
 
     cur->w0 = w0;
     cur->L = L;
@@ -95,7 +98,7 @@ int imbe_unpack(const uint8_t bits[IMBE_BYTES], const imbe_params_t *prev, imbe_
     for (int i = 1; i <= 6; i++) {
         C[i][1] = R[i];
         for (int k = 2; k <= imbe_ji[L9][i - 1]; k++, m++) {
-            unsigned B = imbe_hoba[L9][m - 8];
+            unsigned B = imbe_hoba_at(L9, m - 8);
             C[i][k] = B ? imbe_quantstep[B - 1] * imbe_standdev[k - 2] *
                               ((float)bm[m] - (float)(1u << (B - 1)) + 0.5f)
                         : 0.0f;

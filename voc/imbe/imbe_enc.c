@@ -14,6 +14,7 @@
  *      the block means (G1 by codebook, G2..G6 uniform), higher-order coefficients uniform.
  */
 #include "imbe.h"
+#include "imbe_order.h"
 #include "imbe_tables.h"
 #include <math.h>
 #include <stdlib.h>
@@ -227,7 +228,7 @@ static void quantise(const imbe_params_t *prev, unsigned b0, const uint8_t *vban
     int m = 8;
     for (int i = 1; i <= 6; i++)
         for (int k = 2; k <= imbe_ji[L9][i - 1]; k++, m++) {
-            unsigned B = imbe_hoba[L9][m - 8];
+            unsigned B = imbe_hoba_at(L9, m - 8);
             if (B) bm[m] = (uint16_t)uq(C[i][k], imbe_quantstep[B - 1] * imbe_standdev[k - 2], B);
         }
     /* pack */
@@ -235,7 +236,9 @@ static void quantise(const imbe_params_t *prev, unsigned b0, const uint8_t *vban
     for (unsigned i = 0; i < 6; i++) put_bit(bits, i, (b0 >> (7 - i)) & 1u);
     put_bit(bits, 85, (b0 >> 1) & 1u);
     put_bit(bits, 86, b0 & 1u);
-    for (unsigned i = 0; i < 79; i++) put_bit(bits, 6 + i, (bm[imbe_bo_m[L9][i]] >> imbe_bo_b[L9][i]) & 1u);
+    uint8_t om[79], ob[79];
+    imbe_bit_order(L9, om, ob);
+    for (unsigned i = 0; i < 79; i++) put_bit(bits, 6 + i, (bm[om[i]] >> ob[i]) & 1u);
 }
 
 /* ------------------------------------------------------------------ encoder */

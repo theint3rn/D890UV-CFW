@@ -5,6 +5,9 @@
 #include "hal.h"
 
 uint32_t SystemCoreClock = 4000000u;   /* MSIS 4 MHz after reset */
+/* PLL1 below (M 1, N 20, R 2 from HSE 12 MHz), the 3 flash wait states (range 1, <= 128 MHz) and SPI2 / TIM3 / TIM4 /
+ * TIM15 are set for this value (include/stm32u5.h) */
+_Static_assert(CFW_HCLK == 120000000u, "D890UV: only the stock 120 MHz keeps the SCT3288 SPI2 clock identical");
 
 static bool wait_set(volatile uint32_t *r, uint32_t mask)
 {
@@ -65,11 +68,25 @@ void clock_init(void)
         ok = wait_sws(3u);
         if(!ok) { RCC_CFGR1 = (RCC_CFGR1 & ~3u) | 1u; wait_sws(1u); }
     }
-    if(ok) { SystemCoreClock = 120000000u; }
+    if(ok) { SystemCoreClock = CFW_HCLK; }
     else { g_clk_err = 1; }
 
     /* Kernel clocks: SysTick = HCLK/8 (CCIPR1.SYSTICKSEL = 00, the reset value),
      * ADC1 = HSE 12 MHz (CCIPR3.ADCDACSEL = 011); without HSE: HCLK (000). */
     RCC_CCIPR1 &= ~(3u << 22);
     RCC_CCIPR3 = (RCC_CCIPR3 & ~(7u << 12)) | (ok ? (3u << 12) : 0u);
+    icache_on();
+}
+
+/* Instruction cache (8 KB, RM0456 ch. 7): flash runs with 3 wait states at 120 MHz, so without the cache every
+ * fetch / literal / const-table read outside the prefetch stream stalls. The hardware invalidates it after reset;
+ * wait until that is done, then enable it. 2-way set associative (CR.WAYSEL reset value): ST's choice for the best
+ * hit rate; 1-way (direct mapped) only saves power. Flash writes invalidate it (icache_invalidate in settings.c,
+ * app/cfwcp.c). CFW_NO_ICACHE=1 leaves it off (A/B measurements on hardware). */
+void icache_on(void)
+{
+#ifndef CFW_NO_ICACHE
+    for(uint32_t n = 0; n < 100000u && (ICACHE_SR & 1u); n++) { }   /* BUSYF: reset invalidation running */
+    ICACHE_CR = (1u << 2) | (1u << 16) | (1u << 17) | 1u;           /* 2-way, hit + miss monitors, EN */
+#endif
 }

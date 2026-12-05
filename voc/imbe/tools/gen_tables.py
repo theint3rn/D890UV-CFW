@@ -39,10 +39,12 @@ o.append('/* [L-9][G2..G6]: bits, step */')
 o.append('const uint8_t imbe_ba_bits[48][5] = {\n' + rows([int(ba[2 * i]) for i in range(240)], 5, '%d', True) + '\n};\n')
 o.append('const float imbe_ba_step[48][5] = {\n' + rows([ba[2 * i + 1] for i in range(240)], 5, '%.6ff', True) + '\n};\n')
 o.append('/* [L-9][b8..]: bits of the higher-order DCT coefficients */')
-o.append('const uint8_t imbe_hoba[48][50] = {\n' + rows([int(v) for v in hoba], 50, '%d', True) + '\n};\n')
+ent = [int(hoba[L9 * 50 + i]) for L9 in range(48) for i in range(L9 + 3)]   # row L-9: L-6 entries, rest is 0
+assert all(int(hoba[L9 * 50 + i]) == 0 for L9 in range(48) for i in range(L9 + 3, 50)) and max(ent) < 16
+pk = [ent[2 * k] | (ent[2 * k + 1] << 4) for k in range(len(ent) // 2)]
+o.append('const uint8_t imbe_hoba_pk[%d] = {\n' % len(pk) + rows(pk, 16, '0x%02X') + '\n};\n')
 o.append('/* [L-9][i]: info bit 6+i of the 88-bit frame -> parameter b_m (m) and its bit (b) */')
-o.append('const uint8_t imbe_bo_m[48][79] = {\n' + rows([int(bo[2 * i]) for i in range(48 * 79)], 79, '%d', True) + '\n};\n')
-o.append('const uint8_t imbe_bo_b[48][79] = {\n' + rows([int(bo[2 * i + 1]) for i in range(48 * 79)], 79, '%d', True) + '\n};\n')
+# the bit order tables (mbelib imbe7200x4400_bo) are computed by imbe_order.h instead (same values, 7.6 KB less)
 o.append('/* [L-9][block]: residual block lengths J_i */')
 o.append('const uint8_t imbe_ji[48][6] = {\n' + rows([int(v) for v in ji], 6, '%d', True) + '\n};')
 print('\n'.join(o))

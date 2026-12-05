@@ -133,6 +133,11 @@ static uint16_t avail_col(avail_t a)
     return a == AV_FM || a == AV_RUN ? C_GREEN : a == AV_NO_DEMOD ? C_ORANGE : C_RED;
 }
 
+static uint16_t avail_badge(avail_t a)
+{
+    return a == AV_FM || a == AV_RUN ? C_MODE_OK : a == AV_NO_DEMOD ? C_MODE_PART : C_MODE_NO;
+}
+
 void ui_popup(const char *l1, const char *l2, uint16_t col);
 #define popup ui_popup
 void ui_popup(const char *l1, const char *l2, uint16_t col)
@@ -166,7 +171,7 @@ typedef struct {
     uint32_t min, max;
     const char *const *choices;
     void *ptr;
-    uint8_t size;            /* bytes of *ptr for NUM/HEX/CHOICE */
+    uint8_t size;            /* bytes of *ptr for NUM/HEX/CHOICE; characters for CALL (8, M17 destination 9) */
     bool global;             /* radio-wide (my id / my call), not a channel field */
 } field_t;
 
@@ -176,6 +181,7 @@ static int s_nf, s_fsel, s_cur;           /* field count, selected field, cursor
 static bool s_fresh = true;               /* next digit replaces the number (just selected) */
 static const char *const k_onoff[] = { "Off", "On" };
 static const char *const k_bw[] = { "12.5k", "25k" };
+static const char *const k_nxsys[] = { "Conv", "Type-C", "Type-D" };
 static const char k_callset[] = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/-";
 
 static void add_field(const char *label, ftype_t t, uint32_t min, uint32_t max, const char *const *ch, void *ptr,
@@ -220,6 +226,8 @@ static void build_fields(void)
     case CFW_MODE_NXDN:
         add_field("RAN (0=any)", F_NUM, 0, 63, NULL, &c->ran, 1, false);
         add_field("Group", F_NUM, 0, 65535, NULL, &c->talkgroup, 4, false);
+        add_field("Trunking", F_CHOICE, 0, 2, k_nxsys, &c->nxdn_sys, 1, false);   /* Type-C: CC, Type-D: home rpt */
+        add_field("Home rpt (D)", F_NUM, 1, 30, NULL, &c->nxdn_home, 1, false);
         add_field("My unit ID", F_NUM, 1, 65535, NULL, &g_radio.my_id, 4, true);
         break;
     case CFW_MODE_DSTAR:
@@ -230,6 +238,11 @@ static void build_fields(void)
         break;
     case CFW_MODE_YSF:
         add_field("DG-ID (0=all)", F_NUM, 0, 99, NULL, &c->dgid, 1, false);
+        add_field("MY", F_CALL, 0, 0, NULL, g_radio.my_call, 8, true);
+        break;
+    case CFW_MODE_M17:                               /* channels.h: dst in ur..rpt1[0] (9 chars), CAN in ran */
+        add_field("DST (empty=ALL)", F_CALL, 0, 0, NULL, c->ur, 9, false);
+        add_field("CAN (16=any)", F_NUM, 0, 16, NULL, &c->ran, 1, false);
         add_field("MY", F_CALL, 0, 0, NULL, g_radio.my_call, 8, true);
         break;
     default:
@@ -262,11 +275,12 @@ static int ctcss_idx(uint16_t dhz)
     return 0;
 }
 
-static void call_fix(char *s)       /* keep 8 chars, space padded */
+static int call_w(const field_t *f) { return f->size ? f->size : 8; }
+static void call_fix(char *s, int w)   /* keep w chars, space padded */
 {
-    size_t n = strlen(s);
-    while(n < 8) { s[n++] = ' '; }
-    s[8] = 0;
+    size_t n = strnlen(s, (size_t)w);
+    while(n < (size_t)w) { s[n++] = ' '; }
+    s[w] = 0;
 }
 
 static void field_text(const field_t *f, char *t)
@@ -276,14 +290,14 @@ static void field_text(const field_t *f, char *t)
     case F_MODE: fmt_s(t, modem_mode_name(radio_current()->mode)); break;
     case F_NUM: fmt_u(t, fget(f), 1); break;
     case F_HEX: fmt_hex(t, fget(f), f->max > 0xFFF ? 5 : 3); break;
-    case F_CHOICE: fmt_s(t, f->choices[fget(f) ? 1 : 0]); break;
+    case F_CHOICE: fmt_s(t, f->choices[fget(f) <= f->max ? fget(f) : 0]); break;
     case F_CTCSS: {
         uint16_t v = *(uint16_t *)f->ptr;
         if(!v) { fmt_s(t, "Off"); break; }
         char *p = fmt_u(t, v / 10u, 1); *p++ = '.'; fmt_u(p, v % 10u, 1);
         break;
     }
-    case F_CALL: memcpy(t, f->ptr, 8); t[8] = 0; break;
+    case F_CALL: memcpy(t, f->ptr, (size_t)call_w(f)); t[call_w(f)] = 0; break;
     }
 }
 
@@ -308,7 +322,7 @@ static void field_step(field_t *f, int d)
         fset(f, (uint32_t)v);
         break;
     }
-    case F_CHOICE: fset(f, fget(f) ? 0 : 1); break;
+    case F_CHOICE: fset(f, (uint32_t)(((int)(fget(f) <= f->max ? fget(f) : 0) + d + (int)f->max + 1) % ((int)f->max + 1))); break;
     case F_CTCSS: {
         int n = ctcss_count() + 1;
         int i = (ctcss_idx(*(uint16_t *)f->ptr) + d + n) % n;
@@ -317,7 +331,7 @@ static void field_step(field_t *f, int d)
     }
     case F_CALL: {
         char *s = f->ptr;
-        call_fix(s);
+        call_fix(s, call_w(f));
         const char *pos = strchr(k_callset, s[s_cur]);
         int i = pos ? (int)(pos - k_callset) : 0, n = (int)sizeof k_callset - 1;
         s[s_cur] = k_callset[(i + d + n) % n];
@@ -341,9 +355,9 @@ static void field_digit(field_t *f, int dgt)
     }
     case F_CALL: {
         char *s = f->ptr;
-        call_fix(s);
+        call_fix(s, call_w(f));
         s[s_cur] = (char)('0' + dgt);
-        if(s_cur < 7) { s_cur++; }
+        if(s_cur < call_w(f) - 1) { s_cur++; }
         break;
     }
     default: return;
@@ -382,13 +396,13 @@ static void draw_battery(int x, int y, int left_end)
         low = pc == 0;
         if(left_end + 2 > x - 6 * 4 - 2) { return; }        /* 2 px gap */
     } else {
-        gfx_frame(x, y, 15, 8, C_WHITE);
-        gfx_rect(x + 15, y + 2, 2, 4, C_WHITE);
-        for(int i = 0; i < 4; i++) { gfx_rect(x + 2 + i * 3, y + 2, 2, 4, i < lvl ? col : C_DGREY); }
+        gfx_frame(x, y, 15, 8, C_ICON);
+        gfx_rect(x + 15, y + 2, 2, 4, C_ICON);
+        for(int i = 0; i < 4; i++) { gfx_rect(x + 2 + i * 3, y + 2, 2, 4, i < lvl ? col : C_ICON_OFF); }
     }
     p = t;
     p = fmt_u(p, cv / 100u, 1); *p++ = '.'; fmt_u(p, (cv % 100u) / 10u, 1);
-    gfx_text(x - 6 * 4 - 2, y, t, low ? C_RED : C_WHITE, C_BLUE, 1);
+    gfx_text(x - 6 * 4 - 2, y, t, low ? C_RED : C_HDR_TXT, C_BLUE, 1);
 }
 
 #define header ui_header
@@ -396,14 +410,14 @@ static void draw_battery(int x, int y, int left_end)
 void ui_header(const char *title)
 {
     gfx_rect(0, 0, LCD_W, 11, C_BLUE);
-    gfx_text(2, 2, title, C_YELLOW, C_BLUE, 1);
+    gfx_text(2, 2, title, C_TITLE, C_BLUE, 1);
 }
 
 void ui_softkeys(const char *left, const char *right)
 {
-    gfx_rect(0, LCD_H - 12, LCD_W, 12, C_DGREY);
-    if(left) { gfx_text(3, LCD_H - 10, left, C_WHITE, C_DGREY, 1); }
-    if(right) { gfx_text(LCD_W - 3 - gfx_text_width(right, 1), LCD_H - 10, right, C_WHITE, C_DGREY, 1); }
+    gfx_rect(0, LCD_H - 12, LCD_W, 12, C_BAR);
+    if(left) { gfx_text(3, LCD_H - 10, left, C_BAR_TXT, C_BAR, 1); }
+    if(right) { gfx_text(LCD_W - 3 - gfx_text_width(right, 1), LCD_H - 10, right, C_BAR_TXT, C_BAR, 1); }
 }
 
 static void draw_status_bar(void)
@@ -413,19 +427,19 @@ static void draw_status_bar(void)
     /* mode badge: coloured by what the mode can do right now */
     const char *mn = modem_mode_name(c->mode);
     int w = gfx_text_width(mn, 1) + 4;
-    uint16_t bc = avail_col(mode_avail(c->mode));
+    uint16_t bc = avail_badge(mode_avail(c->mode));
     gfx_rect(0, 0, w, 11, bc);
-    gfx_text(2, 2, mn, C_BLACK, bc, 1);
+    gfx_text(2, 2, mn, C_BADGE_TXT, bc, 1);
     int x = w + 3;
     if(s_locked) { x = gfx_text(x, 2, "LOCK", C_ORANGE, C_BLUE, 1) + 3; }
     if(scan_active()) { x = gfx_text(x, 2, scan_holding() ? "SCN" : "SCAN", C_YELLOW, C_BLUE, 1) + 3; }
     else if(g_radio.monitor) { x = gfx_text(x, 2, "MON", C_GREEN, C_BLUE, 1) + 3; }
-    if(sms_unread()) { gfx_rect(x, 3, 9, 6, C_WHITE); gfx_frame(x, 3, 9, 6, C_BLUE); x += 12; }
+    if(sms_unread()) { gfx_rect(x, 3, 9, 6, C_HDR_TXT); gfx_frame(x, 3, 9, 6, C_BLUE); x += 12; }
     if(!s_locked && !scan_active() && !g_radio.monitor && !bb_ready() && x < LCD_W - 70) { x = gfx_text(x, 2, "BB", C_GREY, C_BLUE, 1); }
     if(rset_get(RS_TIMEDISP) && rtc_now() && LCD_W >= 160) {
         char t[8];
         ui_fmt_time(t, rtc_now(), false);
-        gfx_text(LCD_W - 19 - 26 - 33, 2, t, C_WHITE, C_BLUE, 1);
+        gfx_text(LCD_W - 19 - 26 - 33, 2, t, C_HDR_TXT, C_BLUE, 1);
     }
     draw_battery(LCD_W - 19, 2, x - 3);
 }
@@ -436,7 +450,7 @@ static void draw_digital(const channel_t *c)
     if(g_radio.tx) {
         gfx_text(4, 81, "TX TEST: DUMMY LOAD ONLY", C_RED, C_BLACK, 1);
         {
-            cfw_vocoder_t vv = c->mode == CFW_MODE_P25P1 ? CFW_VOC_IMBE_88 : c->mode == CFW_MODE_DSTAR ? CFW_VOC_AMBE_DSTAR : CFW_VOC_AMBE2_49;
+            cfw_vocoder_t vv = radio_tx_vocoder(c->mode);
             p = fmt_s(fmt_s(t, "voc "), voice_codec_name_for(vv));
             fmt_s(p, voice_codec_interoperable_for(vv) ? " (unverif)" : ": not interop");
             gfx_text(4, 90, t, C_ORANGE, C_BLACK, 1);
@@ -556,11 +570,11 @@ static void draw_main(void)
     /* RX/TX + channel details */
     if(g_radio.tx) {
         gfx_rect(4, 50, 18, 10, C_RED);
-        gfx_text(7, 51, "TX", C_WHITE, C_RED, 1);
+        gfx_text(7, 51, "TX", C_TX_TXT, C_RED, 1);
     } else {
-        uint16_t bg = g_radio.carrier ? C_GREEN : C_GREY;      /* green = carrier (reg 0x0E bit 14) */
+        uint16_t bg = g_radio.carrier ? C_MODE_OK : C_BADGE_OFF;      /* green = carrier (reg 0x0E bit 14) */
         gfx_rect(4, 50, 18, 10, bg);
-        gfx_text(7, 51, "RX", C_BLACK, bg, 1);
+        gfx_text(7, 51, "RX", C_BADGE_TXT, bg, 1);
         int dbm = rf_rssi_dbm(g_radio.rssi);
         char r[12], *q = r;
         if(dbm < 0) { *q++ = '-'; dbm = -dbm; }
@@ -590,7 +604,8 @@ static void draw_main(void)
         if(c->mode == CFW_MODE_P25P2) { p = fmt_s(p, " S"); p = fmt_u(p, c->slot, 1); }
         break;
     case CFW_MODE_NXDN:
-        p = fmt_s(p, "RAN"); p = fmt_u(p, c->ran, 1);
+        if(c->nxdn_sys == 2) { p = fmt_s(p, "TYPE-D R"); p = fmt_u(p, c->nxdn_home, 1); }
+        else { p = fmt_s(p, "RAN"); p = fmt_u(p, c->ran, 1); if(c->nxdn_sys == 1) { p = fmt_s(p, " TYPE-C"); } }
         if(c->talkgroup) { p = fmt_s(p, " G"); p = fmt_u(p, c->talkgroup, 1); }
         break;
     case CFW_MODE_DSTAR:
@@ -599,6 +614,13 @@ static void draw_main(void)
     case CFW_MODE_YSF:
         p = fmt_s(p, "DG-ID "); p = fmt_u(p, c->dgid, 1);
         break;
+    case CFW_MODE_M17: {
+        const char *d = ch_m17_dst(c);
+        p = fmt_s(p, (d[0] && d[0] != ' ') ? d : "ALL");
+        p = fmt_s(p, " CAN");
+        if(ch_m17_can(c) >= 16) { p = fmt_s(p, "*"); } else { p = fmt_u(p, ch_m17_can(c), 1); }
+        break;
+    }
     default: break;
     }
     if(c->tx_hz == 0) { fmt_s(p, " RX"); }
@@ -646,23 +668,23 @@ static void draw_main(void)
 static void draw_popup(void)
 {
     if((int32_t)(hal_millis() - s_popup_until) >= 0) { return; }
-    gfx_rect(8, 38, LCD_W - 16, 44, C_BLACK);
+    gfx_rect(8, 38, LCD_W - 16, 44, C_POPUP);
     gfx_frame(8, 38, LCD_W - 16, 44, s_popup_col);
     gfx_frame(9, 39, LCD_W - 18, 42, s_popup_col);
 #if LCD_W < 160
     /* narrow (portrait) panel: shrink the title, split a long second line at a space */
     int sc = gfx_text_width(s_popup[0], 2) <= LCD_W - 20 ? 2 : 1;
-    gfx_text_center(sc == 2 ? 44 : 48, s_popup[0], C_WHITE, C_BLACK, sc);
+    gfx_text_center(sc == 2 ? 44 : 48, s_popup[0], C_WHITE, C_POPUP, sc);
     if(gfx_text_width(s_popup[1], 1) > LCD_W - 20) {
         char a[28], *sp = NULL;
         strcpy(a, s_popup[1]);
         for(char *q = a; *q && gfx_text_width(a, 1) > 0; q++) { if(*q == ' ' && (q - a) * 6 <= LCD_W - 20) { sp = q; } }
-        if(sp) { *sp = 0; gfx_text_center(62, a, s_popup_col, C_BLACK, 1); gfx_text_center(71, sp + 1, s_popup_col, C_BLACK, 1); return; }
+        if(sp) { *sp = 0; gfx_text_center(62, a, s_popup_col, C_POPUP, 1); gfx_text_center(71, sp + 1, s_popup_col, C_POPUP, 1); return; }
     }
-    gfx_text_center(66, s_popup[1], s_popup_col, C_BLACK, 1);
+    gfx_text_center(66, s_popup[1], s_popup_col, C_POPUP, 1);
 #else
-    gfx_text_center(44, s_popup[0], C_WHITE, C_BLACK, 2);
-    gfx_text_center(66, s_popup[1], s_popup_col, C_BLACK, 1);
+    gfx_text_center(44, s_popup[0], C_WHITE, C_POPUP, 2);
+    gfx_text_center(66, s_popup[1], s_popup_col, C_POPUP, 1);
 #endif
 }
 
@@ -674,13 +696,13 @@ static void draw_mode_picker(void)
     for(int i = 0; i < CFW_MODE_COUNT; i++) {
         bool sel = i == s_mode_sel;
         avail_t a = mode_avail((cfw_mode_t)i);
-        uint16_t bg = sel ? C_CYAN : C_BLACK, fg = sel ? C_BLACK : C_WHITE;
+        uint16_t bg = sel ? C_HL : C_BLACK, fg = sel ? C_HL_TXT : C_WHITE;
         gfx_rect(0, 13 + i * 14, LCD_W, 14, bg);
         gfx_text(4, 16 + i * 14, (cfw_mode_t)i == cur ? ">" : " ", fg, bg, 1);
         gfx_text(12, 16 + i * 14, modem_mode_name((cfw_mode_t)i), fg, bg, 1);
         const char *st = a == AV_FM ? "analog" : a == AV_RUN ? (mcu_dsp((cfw_mode_t)i) ? "demod*" : "decode")
                        : a == AV_NO_DEMOD ? "no demod" : "no proto";
-        gfx_text(LCD_W - 4 - gfx_text_width(st, 1), 16 + i * 14, st, sel ? C_BLACK : avail_col(a), bg, 1);
+        gfx_text(LCD_W - 4 - gfx_text_width(st, 1), 16 + i * 14, st, sel ? C_HL_TXT : avail_col(a), bg, 1);
     }
     softkeys("SET", "BACK");
 }
@@ -695,7 +717,7 @@ static void draw_edit(void)
     header(h);
     for(int i = 0; i < s_nf; i++) {
         bool sel = i == s_fsel;
-        uint16_t bg = sel ? C_CYAN : C_BLACK, fg = sel ? C_BLACK : C_WHITE;
+        uint16_t bg = sel ? C_HL : C_BLACK, fg = sel ? C_HL_TXT : C_WHITE;
         gfx_rect(0, 13 + i * 10, LCD_W, 10, bg);
         gfx_text(4, 14 + i * 10, s_f[i].label, fg, bg, 1);
         field_text(&s_f[i], t);
@@ -965,7 +987,7 @@ static void edit_key(int k)
     case KEY_KNOB_CW: field_step(f, +1); break;
     case KEY_KNOB_CCW: field_step(f, -1); break;
     case KEY_STAR: field_back(f); break;
-    case KEY_HASH: if(f->t == F_CALL && s_cur < 7) { s_cur++; } else if(f->t != F_CALL) { field_step(f, +1); } break;
+    case KEY_HASH: if(f->t == F_CALL && s_cur < call_w(f) - 1) { s_cur++; } else if(f->t != F_CALL) { field_step(f, +1); } break;
     case KEY_EXIT: um_open(UM_ROOT); s_screen = SCR_MENU; break;
     case KEY_PF3: case KEY_P1: field_step(&s_f[0], +1); break;
     default:

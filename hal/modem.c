@@ -1,4 +1,5 @@
 #include <string.h>
+#include "mode_arena.h"
 #include "modem_core.h"
 #include "hal.h"
 #include "voice.h"
@@ -26,7 +27,7 @@ volatile bool g_modem_tx_request;
 volatile uint32_t g_modem_tune_rx, g_modem_tune_tx;
 
 static const char *const k_mode_names[CFW_MODE_COUNT] = {
-    "FM", "DMR", "P25", "P25P2", "DSTAR", "NXDN", "YSF",
+    "FM", "DMR", "P25", "P25P2", "DSTAR", "NXDN", "YSF", "M17",
 };
 
 const char *modem_mode_name(cfw_mode_t m) { return (unsigned)m < CFW_MODE_COUNT ? k_mode_names[m] : "?"; }
@@ -46,6 +47,7 @@ static void pf_data_rx(uint8_t type, const uint8_t *d, size_t n) { modem_data_ho
 static void pf_call_info(const cfw_call_info_t *ci) { s_call = *ci; }
 static bool pf_tune(uint32_t rx, uint32_t tx) { g_modem_tune_rx = rx; g_modem_tune_tx = tx; return true; }
 static bool pf_request_tx(void) { g_modem_tx_request = true; return true; }
+__attribute__((weak)) bool modem_tx_permitted(uint32_t tx_hz) { (void)tx_hz; return false; }   /* app/radio.c */
 
 static const cfw_platform_t k_platform = {
     .api_version = CFW_MODEM_API_VERSION,
@@ -119,13 +121,16 @@ bool modem_set_mode(cfw_mode_t mode, const cfw_chan_cfg_t *cfg)
     memset(&s_call, 0, sizeof s_call);
     s_voice_frames = 0; s_rx_syms = 0;
     s_avail = MODEM_OK;
-    if(mode == CFW_MODE_FM) { return true; }
+    if(mode == CFW_MODE_FM) { arena_release(); return true; }      /* per-mode RAM handed back (mode_arena.h) */
     const cfw_proto_t *p = modem_find(mode);
-    if(!p) { s_avail = MODEM_NO_PROTO; return false; }
+    if(!p) { s_avail = MODEM_NO_PROTO; arena_release(); return false; }
     for(int i = 0; i < s_nbackends; i++) {
         if(s_backends[i]->supports(&p->air)) { s_backend = s_backends[i]; break; }
     }
-    if(!s_backend) { s_avail = MODEM_NO_DEMOD; return false; }
+    if(!s_backend) { s_avail = MODEM_NO_DEMOD; arena_release(); return false; }
+#ifdef CFW_MODE_ARENA
+    arena_proto_enter(p, &k_platform);   /* hal/mode_arena.c: a different proto gets a zeroed P slot + fresh init() */
+#endif
     s_proto = p;
     if(p->rx_reset) { p->rx_reset(p->ctx); }
     if(p->configure) { p->configure(p->ctx, &s_cfg); }
@@ -209,7 +214,7 @@ void modem_poll(void)
     if(g_modem_tx_request) {
         g_modem_tx_request = false;
         cfw_tx_req_t r = { .voice = false };
-        modem_ptt(true, &r);
+        if(!s_tx && modem_tx_permitted(s_tx_hz)) { modem_ptt(true, &r); }
     }
     if(s_backend) { s_backend->poll(); }
 }

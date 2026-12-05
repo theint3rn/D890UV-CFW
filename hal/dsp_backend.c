@@ -40,6 +40,7 @@ bool dspb_mode_for(const cfw_air_t *a, int *mode)
         else { m = DSP_MODE_DMR; }
         break;
     case CFW_MOD_GMSK:   m = DSP_MODE_DSTAR; break;
+    case CFW_MOD_4FSK_RRC50: m = DSP_MODE_M17; break;
     case CFW_MOD_HDQPSK: m = DSP_MODE_P25P2; break;
     default: return false;
     }
@@ -245,7 +246,7 @@ static void fm_rx_poll(void)
     float lvl = 0;
     while(s_fm_rd != w) {
         float v = (float)ring[ADC_FRAME_CH * s_fm_rd] - 2048.0f;
-        s_fm_rd = (s_fm_rd + 1u) % ADC_RING_FRAMES;
+        if(++s_fm_rd == ADC_RING_FRAMES) { s_fm_rd = 0; }     /* (was a modulo per 48 kHz sample) */
         s_fm_acc += v;
         if(++s_fm_n < 6) { continue; }
         float x = s_fm_acc / 6.0f;
@@ -267,7 +268,20 @@ static void fm_rx_poll(void)
 
 static float (*s_fm_src)(void);
 void dspb_fm_set_source(float (*src)(void)) { s_fm_src = src; }
-float dsp_sinf(float x) { return sinf(x); }
+/* per-sample sine of the tone / AFSK / signalling generators (FM TX tone, APRS, MDC, alerts, ...): odd polynomial on
+ * [-pi/2, pi/2] after reduction by pi (two-part pi), |error| <= 1.1e-7 against sinf (~-139 dB, far below the 12-bit
+ * DAC). libm sinf needed its slow argument reduction for most phases: ~17 % of the CPU in FM TX (docs/OPTIMIZE.md). */
+float dsp_sinf(float x)
+{
+    float q = x * 0.318309886f;
+    int k = (int)(q >= 0 ? q + 0.5f : q - 0.5f);
+    float kf = (float)k;
+    float r = (x - kf * 3.140625f) - kf * 9.67653589793e-4f;
+    float r2 = r * r;
+    float s = r + r * r2 * (-1.66666667e-1f + r2 * (8.33333292e-3f + r2 * (-1.98408044e-4f + r2 * (2.75255597e-6f +
+                                                                                                 r2 * -2.38974246e-8f))));
+    return (k & 1) ? -s : s;
+}
 
 bool dspb_fm_tx(bool on, uint16_t tone_hz, uint16_t ctcss_dhz)
 {
@@ -307,8 +321,8 @@ static void fm_tx_poll(void)
     uint32_t free = (r + DAC_RING - 16u - s_tx_w) % DAC_RING;
     float w = 6.2831853f * (float)s_fm_tone / (float)ADC_FS, wc = 6.2831853f * (float)s_fm_ctcss / 10.0f / (float)ADC_FS;
     for(uint32_t i = 0; i < free; i++) {
-        float hz = (s_fm_src ? s_fm_src() : 2500.0f * sinf(s_fm_ph)) +
-                   (s_fm_ctcss ? 500.0f * sinf(s_fm_ct_ph) : 0.0f);   /* 2.5 kHz tone / AFSK source, 500 Hz CTCSS */
+        float hz = (s_fm_src ? s_fm_src() : 2500.0f * dsp_sinf(s_fm_ph)) +
+                   (s_fm_ctcss ? 500.0f * dsp_sinf(s_fm_ct_ph) : 0.0f);   /* 2.5 kHz tone / AFSK source, 500 Hz CTCSS */
         s_fm_ph += w; if(s_fm_ph > 6.2831853f) { s_fm_ph -= 6.2831853f; }
         s_fm_ct_ph += wc; if(s_fm_ct_ph > 6.2831853f) { s_fm_ct_ph -= 6.2831853f; }
         ring[(s_tx_w + i) % DAC_RING] = (uint16_t)DAC_CODE((uint16_t)DSP_MOD_DAC(hz));

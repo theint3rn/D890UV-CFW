@@ -55,6 +55,12 @@ void nxdn_tx_typed_voice_frame(uint8_t lich7, const uint8_t scch_info[4], const 
     voice_frame(NXDN_CH_SCCH, lich7, scch_info, facch1_first, facch1_second, vch, false, out);
 }
 
+void nxdn_tx_typed_frame(uint8_t lich7, const uint8_t scch_info[4], const uint8_t *facch1_first,
+                         const uint8_t *facch1_second, const uint8_t *vch, bool efr, uint8_t out[NXDN_FRAME_DIBITS])
+{
+    voice_frame(NXDN_CH_SCCH, lich7, scch_info, facch1_first, facch1_second, vch, efr, out);
+}
+
 void nxdn_tx_udch_frame(uint8_t lich7, const uint8_t info[23], uint8_t out[NXDN_FRAME_DIBITS])
 {
     uint8_t bits[384];

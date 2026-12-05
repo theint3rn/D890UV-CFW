@@ -6,7 +6,9 @@
  *            (AMBE+2 3600x2450: DMR, NXDN EHR, YSF DN, P25 Ph2; 72 bits with FEC, converted from / to the 49 bits the
  *            protocol glue uses). Mode B: the same with PCM from the MCU (test tone) instead of the microphone. Mode C:
  *            external AMBE packets, if a chip answers PRODID (also D-STAR). Not proven on a real chip yet.
- *   sine     cfw/voc/voc_sine.c, own harmonic test codec filling the payloads. TEST ONLY - NOT INTEROPERABLE.
+ *   sine     cfw/voc/voc_sine.c, own harmonic test codec filling the payloads (also the 64-bit M17 slot when Codec 2
+ *            is not there or sine is selected). TEST ONLY - NOT INTEROPERABLE. Coded on the MCU like imbe / codec2,
+ *            so microphone and speaker go through the SCT3288 as PCM.
  *            Fallback whenever the backend above is not there.
  * TX source: test tone (Menu > Test tone, 440 Hz at -6 dBFS) or the microphone through the SCT3288 (frames, or PCM for
  * the IMBE coder); silence when the chip does not answer. RX: the SCT3288 plays its own frames on the speaker; audio
@@ -21,6 +23,13 @@
 #include "voc_sct.h"
 #include "voc_imbe.h"
 #include "ambe_fec.h"
+#include "mode_arena.h"
+#if __has_include("voc_codec2.h")   /* M17 voice: voc/codec2 (built when proto/m17 is in the build) */
+#include "voc_codec2.h"
+#define HAVE_CODEC2 1
+#else
+#define HAVE_CODEC2 0
+#endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -45,21 +54,58 @@ static void pcm_in(const uint8_t *be);
 
 void voice_init(void)
 {
+#ifndef CFW_MODE_ARENA
     voc_sine_enc_init(&s_enc);
     voc_sine_dec_init(&s_dec);
     voc_imbe_init();
+#endif                                                    /* arena: set up when a codec first gets the V slot */
     sct_set_sinks(chan_in, pcm_in);
     memset(&s_meter, 0, sizeof s_meter);
 }
 
+/* MCU codec state lives in the arena's V slot (hal/mode_arena.h): claim it before every codec call; when the slot was
+ * just handed over (zeroed), set the codec's state up again */
+static void use_sine(void) { if(arena_voc_use(ARENA_V_SINE)) { voc_sine_enc_init(&s_enc); voc_sine_dec_init(&s_dec); } }
+static void use_imbe(void) { if(arena_voc_use(ARENA_V_IMBE)) { voc_imbe_init(); } }
+
 void voice_set_test_tone(uint16_t hz) { s_tone_hz = hz; }
 uint16_t voice_test_tone(void) { return s_tone_hz; }
 /* which backend codes this vocoder type right now */
-typedef enum { VB_SINE, VB_SCT, VB_EXT, VB_IMBE } vback_t;
+typedef enum { VB_SINE, VB_SCT, VB_EXT, VB_IMBE, VB_C2 } vback_t;
+
+static bool is_c2(cfw_vocoder_t voc) { return voc == CFW_VOC_CODEC2_3200 || voc == CFW_VOC_CODEC2_1600; }
+
+#if HAVE_CODEC2
+/* Codec 2 state lives in a pool: the per-mode RAM arena where the platform has one (override this), else static */
+#ifndef CFW_MODE_ARENA                              /* arena builds: hal/mode_arena.c hands out the V slot */
+__attribute__((weak)) void *voice_c2_pool(size_t *cap)
+{
+    static uint8_t pool[VOC_CODEC2_POOL_3200] __attribute__((aligned(16)));
+    *cap = sizeof pool;
+    return pool;
+}
+#else
+void *voice_c2_pool(size_t *cap);
+#endif
+/* opened on demand on the pool the hook gives now; the handle never outlives that pool (voc_codec2 cookie) */
+static bool c2_ready_for(cfw_vocoder_t voc)
+{
+    int want = voc == CFW_VOC_CODEC2_1600 ? 1600 : 3200;
+    size_t cap = 0;
+    void *p = voice_c2_pool(&cap);
+    if(p && voc_codec2_owns(p) && voc_codec2_mode() == want) { return true; }
+    return p && voc_codec2_open(want, p, cap);
+}
+void voice_codec2_release(void) { voc_codec2_close(); }
+#else
+void voice_codec2_release(void) { }
+static bool c2_ready_for(cfw_vocoder_t voc) { (void)voc; return false; }
+#endif
 
 static vback_t backend_for(cfw_vocoder_t voc)
 {
     uint8_t sel = g_voc_select;
+    if(is_c2(voc)) { return (sel == 1 || !c2_ready_for(voc)) ? VB_SINE : VB_C2; }   /* cfw/voc/codec2 (M17) */
     if(voc == CFW_VOC_IMBE_88) { return sel == 1 ? VB_SINE : VB_IMBE; }   /* cfw/voc/imbe */
     if(sel == 1 || sel == 2) { return VB_SINE; }
     /* the internal vocoder has no 3600x2400 (D-STAR) rate: only an external AMBE chip would */
@@ -75,6 +121,7 @@ const char *voice_codec_name_for(cfw_vocoder_t voc)
     case VB_SCT:  return "SCT3288";
     case VB_EXT:  return "ext AMBE";
     case VB_IMBE: return "imbe";
+    case VB_C2:   return "codec2";
     default:      return "sine TEST";
     }
 }
@@ -191,11 +238,11 @@ static sct_sess_t wanted_session(vback_t txb, vback_t rxb)
             bool mic = !s_tone_hz && g_sct_force != 2 && sct_can(SCT_ENC_MIC);
             return mic ? SCT_ENC_MIC : SCT_ENC_PCM;
         }
-        return txb == VB_IMBE && mic_source() ? SCT_MIC_PCM : SCT_OFF;
+        return (txb == VB_IMBE || txb == VB_C2 || txb == VB_SINE) && mic_source() ? SCT_MIC_PCM : SCT_OFF;
     }
     if(s_rx_on) {
         if(rxb == VB_SCT) { return SCT_DEC; }
-        if(rxb == VB_IMBE) { return SCT_PLAY_PCM; }      /* decoded on the MCU: speaker through the chip */
+        if(rxb == VB_IMBE || rxb == VB_C2 || rxb == VB_SINE) { return SCT_PLAY_PCM; }   /* decoded on the MCU: speaker through the chip */
     }
     return SCT_OFF;
 }
@@ -285,7 +332,7 @@ const char *voice_tx_source(void)
     if(s_tone_hz) { return "test tone"; }
     vback_t b = backend_for(s_tx_voc);
     if(b == VB_SCT) { return sct_can(SCT_ENC_MIC) && g_sct_force != 2 ? "microphone" : "silence (no mic)"; }
-    return b == VB_IMBE && mic_source() ? "microphone" : "silence (no mic)";
+    return (b == VB_IMBE || b == VB_C2 || b == VB_SINE) && mic_source() ? "microphone" : "silence (no mic)";
 }
 
 size_t voice_tx_frame(cfw_vocoder_t voc, uint8_t *bits, size_t nbits)
@@ -317,12 +364,37 @@ size_t voice_tx_frame(cfw_vocoder_t voc, uint8_t *bits, size_t nbits)
     if(be == VB_IMBE) {
         if(nbits < 88) { return 0; }
         tx_audio(pcm);
+        use_imbe();
         return voc_imbe_encode(pcm, bits);
+    }
+#if HAVE_CODEC2
+    if(be == VB_C2) {                                    /* Codec 2: 3200 = 64 bits / 20 ms, 1600 = 64 bits / 40 ms */
+        if(nbits < 64) { return 0; }
+        if(voc == CFW_VOC_CODEC2_1600) {
+            int16_t pc2[2 * VOC_FRAME];
+            tx_audio(pc2);
+            tx_audio(pc2 + VOC_FRAME);
+            voc_codec2_encode(pc2, bits);
+            return 64;
+        }
+        tx_audio(pcm);
+        voc_codec2_encode(pcm, bits);
+        return 64;
+    }
+#endif
+    if(is_c2(voc)) {                                     /* no Codec 2 (or sine selected): sine test codec in the 64 bits */
+        if(nbits < 64) { return 0; }
+        tx_audio(pcm);
+        if(voc == CFW_VOC_CODEC2_1600) { tx_audio(pcm); }   /* 40 ms frame: the sine codec carries the second 20 ms */
+        use_sine();
+        voc_sine_encode(&s_enc, pcm, bits, 64);
+        return 64;
     }
     tx_audio(pcm);
     /* sine test codec: 49 bits (AMBE payload; D-STAR: first 49 of the 72-bit slot, no AMBE FEC) or 88 (IMBE) */
     int nb = (voc == CFW_VOC_IMBE_88) ? 88 : 49;
     if(nbits < (size_t)nb) { return 0; }
+    use_sine();
     voc_sine_encode(&s_enc, pcm, bits, nb);
     return voc == CFW_VOC_AMBE_DSTAR ? nbits : (size_t)nb;
 }
@@ -335,7 +407,7 @@ static int s_repeats;
 void voice_rx_frame(cfw_vocoder_t voc, const uint8_t *bits, size_t nbits, int errs)
 {
     int16_t pcm[VOC_FRAME];
-    int nb = (voc == CFW_VOC_IMBE_88) ? 88 : 49;      /* D-STAR: the 49 test-codec bits lead the 72-bit frame */
+    int nb = (voc == CFW_VOC_IMBE_88) ? 88 : is_c2(voc) ? 64 : 49;   /* D-STAR: the 49 test-codec bits lead the 72-bit frame */
     if(nbits < (size_t)nb) { return; }
     if(voc != s_rx_voc || !s_rx_on) { s_decq_n = 0; s_decq_rd = 0; s_dec_go = false; s_play_rd = g_emu_pcm_wr; s_play_go = false; }
     s_rx_voc = voc;
@@ -343,8 +415,37 @@ void voice_rx_frame(cfw_vocoder_t voc, const uint8_t *bits, size_t nbits, int er
     s_rx_demand_ms = hal_millis();
     vback_t be = backend_for(voc);
     if(be == VB_IMBE) {                                  /* own repeat/mute handling */
+        use_imbe();
         if(voc_imbe_decode(bits, errs, pcm) != 0) { s_meter.bad++; }
         push_pcm(pcm);
+        s_meter.frames++;
+        s_last_rx_ms = hal_millis();
+        return;
+    }
+    if(is_c2(voc)) {
+        /* bad frame (errs < 0): repeat the last good one, mute after 3; 1600 frames are 40 ms (320 samples) */
+        static uint8_t c2_last[8];
+        static int c2_rep;
+        int16_t pc[320];
+        if(errs < 0) {
+            s_meter.bad++;
+            if(++c2_rep > 3) { memset(pc, 0, sizeof pc); goto c2_out; }
+        } else {
+            c2_rep = 0;
+            memcpy(c2_last, bits, 8);
+        }
+#if HAVE_CODEC2
+        if(be == VB_C2) { voc_codec2_decode(c2_last, pc); }
+        else
+#endif
+        {                                                /* sine test codec (see voice_tx_frame) */
+            use_sine();
+            voc_sine_decode(&s_dec, c2_last, 64, pc);
+            if(voc == CFW_VOC_CODEC2_1600) { voc_sine_decode(&s_dec, c2_last, 64, pc + VOC_FRAME); }
+        }
+    c2_out:
+        push_pcm(pc);
+        if(voc == CFW_VOC_CODEC2_1600) { push_pcm(pc + VOC_FRAME); }
         s_meter.frames++;
         s_last_rx_ms = hal_millis();
         return;
@@ -374,6 +475,7 @@ void voice_rx_frame(cfw_vocoder_t voc, const uint8_t *bits, size_t nbits, int er
         s_last_rx_ms = hal_millis();
         return;
     }
+    use_sine();
     voc_sine_decode(&s_dec, use, nb, pcm);
     push_pcm(pcm);
     s_meter.frames++;
@@ -420,4 +522,14 @@ void voice_tick(void)
 }
 
 const voice_meter_t *voice_meter(void) { return &s_meter; }
-void voice_meter_reset(void) { memset(&s_meter, 0, sizeof s_meter); voc_sine_dec_init(&s_dec); memset(s_last, 0, sizeof s_last); s_repeats = 0; }
+void voice_meter_reset(void)
+{
+    memset(&s_meter, 0, sizeof s_meter);
+#ifdef CFW_MODE_ARENA
+    if(arena_voc_owner() != ARENA_V_SINE) { memset(&s_dec, 0, sizeof s_dec); }   /* re-inited when sine gets the slot */
+    else
+#endif
+    { voc_sine_dec_init(&s_dec); }
+    memset(s_last, 0, sizeof s_last);
+    s_repeats = 0;
+}

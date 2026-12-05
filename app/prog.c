@@ -51,7 +51,7 @@
 #define U_RDR  REG32(USART1_BASE + 0x24)
 #define U_TDR  REG32(USART1_BASE + 0x28)
 #define USART1_IRQ 61
-#define PCLK2_HZ 120000000u
+#define PCLK2_HZ CFW_HCLK
 #define BAUD 115200u
 #endif
 
@@ -294,7 +294,7 @@ void prog_draw(void)
     char t[32], *p;
     gfx_clear(C_BLACK);
     gfx_rect(0, 0, LCD_W, 12, C_BLUE);
-    gfx_text(4, 2, "CPS LINK", C_WHITE, C_BLUE, 1);
+    gfx_text(4, 2, "CPS LINK", C_HDR_TXT, C_BLUE, 1);
     gfx_text_center(24, "PROGRAM MODE", C_YELLOW, C_BLACK, 2);
     int y = 50;
     p = fmt_s(t, "rx "); p = fmt_u(p, s_bytes_rx, 1); p = fmt_s(p, " B"); (void)p;

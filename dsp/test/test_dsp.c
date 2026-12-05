@@ -11,7 +11,7 @@
 #include "modem.h"
 
 extern const cfw_proto_t *const cfw_proto_reg_k_dmr, *const cfw_proto_reg_k_nxdn, *const cfw_proto_reg_k_p25p1,
-    *const cfw_proto_reg_k_p25p2, *const cfw_proto_reg_k_dstar, *const cfw_proto_reg_k_ysf;
+    *const cfw_proto_reg_k_p25p2, *const cfw_proto_reg_k_dstar, *const cfw_proto_reg_k_ysf, *const cfw_proto_reg_k_m17;
 
 static uint32_t g_voice, g_now;
 static uint32_t pnow(void) { return g_now; }
@@ -34,6 +34,7 @@ static const tcase_t k_cases[] = {
     { DSP_MODE_NXDN96, "nxdn_call.sym",  NULL },                 /* BER only (EFR stream not generated) */
     { DSP_MODE_DSTAR,  "dstar_call.sym", &cfw_proto_reg_k_dstar },
     { DSP_MODE_P25P2,  "p25p2_call.sym", &cfw_proto_reg_k_p25p2 },
+    { DSP_MODE_M17,    "m17_call.sym",   &cfw_proto_reg_k_m17 },
 };
 
 static uint8_t g_ref[400000], g_out[400000];

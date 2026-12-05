@@ -55,6 +55,8 @@ void     rset_set_sms_mformat(bool on);
 
 bool     rset_batt_percent(void);             /* status bar battery: true = percent, false = icon */
 void     rset_set_batt_percent(bool on);
+int      rset_theme(void);                    /* colour theme TH_SEL_* (app/theme.h): codeplug record select, radio edit wins */
+void     rset_set_theme(int sel);             /* journal 0xE0 col 11; applies it at once */
 
 /* derived values */
 uint16_t rset_volume_q8(void);                /* volume limit as a gain, 256 = full */

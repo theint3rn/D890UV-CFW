@@ -62,9 +62,9 @@ static inline void bits_arr_set(uint8_t *bits, unsigned n, uint32_t v)
 
 static inline int popcount32(uint32_t v)
 {
-    int c = 0;
-    while (v) { v &= v - 1; c++; }
-    return c;
+    v = v - ((v >> 1) & 0x55555555u);              /* SWAR bit count: constant time (was a loop per set bit) */
+    v = (v & 0x33333333u) + ((v >> 2) & 0x33333333u);
+    return (int)((((v + (v >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24);
 }
 
 /* dibit stream <-> bit array */

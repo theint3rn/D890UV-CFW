@@ -4,15 +4,15 @@ CC ?= cc
 C  := ..
 P  := $(C)/proto
 B  := $(C)/build_streams
-CFLAGS := -std=gnu11 -O2 -w -DCFW_HOST $(DSPFLAGS) -I. -Itest -I$(C)/hal -I$(C)/voc -I$(C)/voc/imbe -I$(C)/app/protos \
+CFLAGS := -std=gnu11 -O2 -w -DCFW_HOST $(DSPFLAGS) -I. -Itest -I$(C)/hal -I$(C)/voc -I$(C)/voc/imbe -I$(C)/app/protos -I$(C)/app \
           -I$(P)/dmr_nxdn/common -I$(P)/dmr_nxdn/dmr -I$(P)/dmr_nxdn/nxdn -I$(P)/p25/include \
-          -I$(P)/dstar_ysf/common -I$(P)/dstar_ysf/dstar -I$(P)/dstar_ysf/ysf
+          -I$(P)/dstar_ysf/common -I$(P)/dstar_ysf/dstar -I$(P)/dstar_ysf/ysf -I$(P)/m17/include
 LIBS := $(C)/app/protos/*.c $(P)/dmr_nxdn/common/*.c $(P)/dmr_nxdn/dmr/*.c $(P)/dmr_nxdn/nxdn/*.c \
-        $(P)/p25/src/*.c $(P)/dstar_ysf/common/*.c $(P)/dstar_ysf/dstar/*.c $(P)/dstar_ysf/ysf/*.c
+        $(P)/p25/src/*.c $(P)/dstar_ysf/common/*.c $(P)/dstar_ysf/dstar/*.c $(P)/dstar_ysf/ysf/*.c $(P)/m17/src/*.c
 
 $(B)/test_dsp: dsp_demod.c dsp_demod.h test/*.c test/*.h
 	@mkdir -p $(B)
-	$(CC) $(CFLAGS) dsp_demod.c test/chansim.c test/test_dsp.c $(LIBS) -lm -o $@
+	$(CC) $(CFLAGS) dsp_demod.c test/chansim.c test/test_dsp.c test/host_stubs.c $(LIBS) -lm -o $@
 
 $(B)/mkwave: dsp_demod.c test/chansim.c test/mkwave.c
 	@mkdir -p $(B)

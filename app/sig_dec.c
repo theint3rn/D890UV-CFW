@@ -197,7 +197,13 @@ static void mdc_event(uint8_t op, uint8_t arg, uint16_t unit, uint16_t target, c
 }
 static float s_mre, s_mim, s_mre2, s_mim2, s_mpr, s_mpi, s_mph;
 
-static int popc64(uint64_t v) { int n = 0; while(v) { v &= v - 1; n++; } return n; }
+static int pop32(uint32_t v)
+{
+    v = v - ((v >> 1) & 0x55555555u);              /* SWAR bit count: constant time (was a loop per set bit) */
+    v = (v & 0x33333333u) + ((v >> 2) & 0x33333333u);
+    return (int)((((v + (v >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24);
+}
+static int popc64(uint64_t v) { return pop32((uint32_t)v) + pop32((uint32_t)(v >> 32)); }
 
 static void mdc_bit(int k, int xorbit)
 {

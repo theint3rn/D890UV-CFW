@@ -19,6 +19,7 @@
 #include "voice.h"
 #include "dsp_backend.h"
 #include "dbg.h"
+#include "perf.h"
 #ifndef CFW_BUILD
 #define CFW_BUILD "?"
 #endif
@@ -36,15 +37,34 @@ static void task_20ms(void)
     power_poll();
     for(int k; (k = keys_get()) != KEY_NONE; ) { ui_key(k); }
 }
-static void task_ui(void) { ui_draw(); }
+volatile perf_t g_perf;
+static void task_ui(void)
+{
+    uint32_t t0 = hal_micros();
+    ui_draw();
+    perf_add(&g_perf.ui_last_us, &g_perf.ui_max_us, &g_perf.ui_n, hal_micros() - t0);
+}
 
 /* debug: longest main-loop pass (us); the ADC/DAC rings hold 80 ms */
 volatile uint32_t g_dbg_max_pass_us;
+volatile uint32_t g_stack_free_min = 0xFFFFFFFFu;   /* stack bytes never used since reset (startup.c paint), as D168UV */
+/* the scan walks up to ~490 KB of paint (~1 CPU point at 1 Hz): only when a test / debugger sets g_stack_scan */
+volatile uint8_t g_stack_scan;
+uint32_t stack_free_bytes(void);
+static __attribute__((unused)) void task_1s(void)
+{
+    if(!g_stack_scan) { return; }
+    uint32_t f = stack_free_bytes();
+    if(f < g_stack_free_min) { g_stack_free_min = f; }
+}
 
 static task_t s_tasks[] = {
     { 10, 0, task_10ms },
     { 20, 0, task_20ms },
     { 100, 0, task_ui },
+#ifndef CFW_HW_BUILD   /* radio builds: the debugger reads the paint itself */
+    { 1000, 0, task_1s },
+#endif
 };
 
 static void boot_checks(void)
@@ -101,8 +121,11 @@ int main(void)
     radio_boot_ptt_lock();      /* PTT held at power-on / after a fault reset: no TX until it is released */
     prog_init();                /* CPS link on USART1 (codeplug only) */
 
+    g_perf.boot_us = hal_micros();
+    g_perf.pass_min_us = ~0u;
     for(;;) {
         uint32_t t_pass = hal_micros();
+        g_perf.loop_us = t_pass - g_perf.boot_us;
         safety_main_alive();                /* F2 stall watch + F3 watchdog refresh */
         bb_poll();
         prog_poll();
@@ -122,6 +145,18 @@ int main(void)
         }
         uint32_t dt = hal_micros() - t_pass;
         if(dt > g_dbg_max_pass_us) { g_dbg_max_pass_us = dt; }
-        if(!ran && !modem_transmitting()) { wfi(); }
+        if(dt < g_perf.pass_min_us) { g_perf.pass_min_us = dt; }
+        g_perf.work_us += dt - g_perf.pass_min_us;
+        /* sleep until the next 5 ms tick also while transmitting: the DAC ring holds 80 ms and RX already lives with
+         * the same 5 ms poll cadence for the baseband link (docs/OPTIMIZE.md). CFW_TX_SPIN: old busy loop in TX. */
+#ifdef CFW_TX_SPIN
+        if(!ran && !modem_transmitting()) {
+#else
+        if(!ran) {
+#endif
+            uint32_t t_w = hal_micros();
+            wfi();
+            g_perf.idle_us += hal_micros() - t_w;
+        }
     }
 }

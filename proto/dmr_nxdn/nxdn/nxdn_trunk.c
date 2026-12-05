@@ -177,7 +177,8 @@ void nxt_on_rx(nxt_t *t, const nxdn_event_t *ev)
 {
     if (t->state == NXT_OFF) return;
     if (t->state == NXT_TRAFFIC) {
-        if (ev->type == NXDN_EV_LICH || ev->type == NXDN_EV_SACCH) t->last_tr = t->now;
+        /* activity = traffic channel frames only: a control channel (RCCH) on this frequency is not our call */
+        if ((ev->type == NXDN_EV_LICH && ev->lich.rf != NXDN_RF_RCCH) || ev->type == NXDN_EV_SACCH) t->last_tr = t->now;
         if (ev->type == NXDN_EV_VOICE_START) t->voice_seen = true;
         if (ev->type == NXDN_EV_VOICE_END) { t->voice_seen = true; t->last_tr = t->now; }
         if (ev->type == NXDN_EV_FACCH1 && ev->len && (ev->data[0] & 0x3Fu) == NXDN_MSG_DISC) back_to_cc(t);
@@ -186,7 +187,7 @@ void nxt_on_rx(nxt_t *t, const nxdn_event_t *ev)
     if (ev->type != NXDN_EV_CAC || !ev->lich.dir) return;
     if (t->cfg.ran >= 0 && (ev->sr & 0x3Fu) != (uint8_t)t->cfg.ran) return;
     t->last_cc = t->now;
-    if (ev->sr & 1u) {        /* dual message format: two 72-bit messages */
+    if ((ev->sr >> 6) & 1u) { /* SR structure bit 0 (TS 1-A table 6.3-1) = dual message format: two 72-bit messages */
         cc_msg(t, ev->data, 9);
         cc_msg(t, ev->data + 9, 9);
     } else {

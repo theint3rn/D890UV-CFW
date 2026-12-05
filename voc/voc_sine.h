@@ -33,7 +33,7 @@ typedef struct {
 
 void voc_sine_enc_init(voc_sine_enc_t *e);
 void voc_sine_dec_init(voc_sine_dec_t *d);
-/* nbits = 49 or 88; bits packed MSB first (49 bits = 7 bytes, 88 bits = 11 bytes) */
+/* nbits = 49, 64 (M17 Codec 2 slot, cfw only) or 88; bits packed MSB first (7 / 8 / 11 bytes) */
 void voc_sine_encode(voc_sine_enc_t *e, const int16_t pcm[VOC_FRAME], uint8_t *bits, int nbits);
 void voc_sine_decode(voc_sine_dec_t *d, const uint8_t *bits, int nbits, int16_t pcm[VOC_FRAME]);
 

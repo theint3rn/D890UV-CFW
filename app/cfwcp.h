@@ -30,6 +30,7 @@ enum {
     CP_SEC_TGLISTS = 6, CP_SEC_TRUNKSYS = 7, CP_SEC_POOL32 = 8, CP_SEC_POOL16 = 9,
     CP_SEC_STOCK = 10,          /* stock CPS data (byte stream, CPS only) */
     CP_SEC_CHEXT = 11, CP_SEC_KEYS = 12, CP_SEC_BANDPLAN = 13, CP_SEC_DSTAR_RPT = 14, CP_SEC_DIGISET = 15,
+    CP_SEC_M17 = 18,            /* M17 settings, one cp_m17_t (absent / all zero = defaults) */
 };
 
 typedef struct {
@@ -80,6 +81,7 @@ typedef struct {
         struct { uint8_t ran, pad[3]; uint32_t group; uint16_t contact, tglist, trunksys; } nxdn;
         struct { char ur[8], rpt1[8], rpt2[8]; } dstar;
         struct { uint8_t dgid; } ysf;
+        struct { uint8_t can; char dst[9]; } m17;   /* CAN 0..15, 16 = any; dst "" = BROADCAST (CODEPLUG.md) */
     } m;
 } cp_channel_t;
 
@@ -101,6 +103,15 @@ typedef struct {
 } cp_chext_t;
 /* user-entered encryption key (kind: 0 DMR BP, 1 DMR ARC4, 2 DMR AES128, 3 DMR AES256, 4 P25 DES, 5 P25 AES256,
  * 6 P25 ADP, 7 NXDN scrambler, 8 NXDN DES, 9 NXDN AES) */
+/* M17 settings (section 18, one record). All zero = defaults: source = radio callsign, no META, RX shows META text and
+ * uses the channel CAN. TX voice rate is per channel (cp_chext_t vocoder, CH_VOC_C2_*). */
+typedef struct {
+    char     src[9];                  /* M17 source callsign (M17 alphabet, may hold a suffix "N0CALL/P"), NUL/space padded */
+    uint8_t  meta;                    /* TX META: 0 off, 1 text, 2 GNSS position from the GPS */
+    uint8_t  flags;                   /* b0 hide received META text, b1 receive any CAN */
+    uint8_t  station;                 /* GNSS station type: 0 fixed, 1 mobile, 2 handheld, 15 other */
+    char     text[52];                /* TX META text (4 blocks of 13), NUL padded, not NUL ended when 52 long */
+} cp_m17_t;
 typedef struct { char name[16]; uint8_t kind, algid; uint16_t key_id; uint8_t len, pad[3]; uint8_t key[32]; } cp_key_t;
 /* P25 IDEN_UP / NXDN channel plan entry of a trunk system */
 typedef struct { uint16_t trunksys; uint8_t iden, flags; uint32_t base_hz, spacing_hz; int32_t tx_offset_hz;
@@ -127,6 +138,7 @@ _Static_assert(sizeof(cp_trunksys_t) == 48, "trunksys");
 _Static_assert(sizeof(cp_chext_t) == 32, "chext");
 _Static_assert(sizeof(cp_key_t) == 56, "key");
 _Static_assert(sizeof(cp_bandplan_t) == 24, "bandplan");
+_Static_assert(sizeof(cp_m17_t) == 64, "m17");
 
 /* reading (memory mapped) */
 bool     cfwcp_check(void);              /* re-validate (magic, version, length, CRC, section bounds) */
@@ -139,6 +151,7 @@ uint32_t cfwcp_crc(void);
 uint32_t cfwcp_generation(void);
 void     cfwcp_apply_radio(void);        /* codeplug radio settings -> g_radio (defaults; persisted edits win) */
 const cp_chext_t *cfwcp_chext(int channel);                 /* NULL = all defaults */
+const cp_m17_t *cfwcp_m17(void);                            /* section 18, NULL = defaults */
 int      cfwcp_key_count(void);                             /* section 12 keys + the stock key tables (stockcp.h) */
 const cp_key_t *cfwcp_key(int i);                           /* user-entered keys (P25 / DMR / NXDN), then stock ones */
 int      cfwcp_own_key_count(void);                         /* section 12 only */
@@ -148,6 +161,8 @@ const void *cfwcp_section(uint16_t id, uint16_t rec_size, uint32_t *count);
 typedef bool (*cfwcp_walk_fn)(const uint8_t *e, uint32_t pos, void *u);
 void     cfwcp_stock_walk(cfwcp_walk_fn fn, void *u);
 int      cfwcp_bandplans(int trunksys, const cp_bandplan_t **first, int max);   /* copies pointers, returns count */
+/* trunk system i (NULL if absent); *cc / *ncc = its control channels (P25, DMR, NXDN Type-C) or repeaters 1..n (Type-D) */
+const cp_trunksys_t *cfwcp_trunksys(int i, const uint32_t **cc, int *ncc);
 /* stock CPS setting stored by the CPS (section 10, CSV text): table = index in the stock .LST order (21 = OptionalSetting,
  * 34 = NXSetting, 19 = APRS, 22 = AlertTone), col = CSV column (cfw_cps/schema/stock_d890uv.json). Record tables only hold
  * values that differ from the stock default: returns false when the value is the default (or absent). */
@@ -176,7 +191,8 @@ uint16_t cfwcp_member(uint32_t first, int k);                 /* pool16[first + 
 #define CP_JT_MARK      0xEEu
 #define CP_JT_CRCFIX    0xEFu
 enum { CP_SET_KEY_P1 = 0, CP_SET_KEY_P2, CP_SET_KEY_PF1, CP_SET_KEY_PF2, CP_SET_KEY_PF3, CP_SET_KEY_PF3L,
-       CP_SET_ENCRYPTION = 6, CP_SET_SMS_FORMAT = 7, CP_SET_START_ZONE = 8, CP_SET_START_CH = 9, CP_SET_BATT_PCT = 10 };
+       CP_SET_ENCRYPTION = 6, CP_SET_SMS_FORMAT = 7, CP_SET_START_ZONE = 8, CP_SET_START_CH = 9, CP_SET_BATT_PCT = 10,
+       CP_SET_THEME = 11 };
 enum { CP_CH_POWER = 0 };
 typedef struct { uint8_t table, col; uint16_t row; char text[8]; } cp_edit_t;
 int      cfwcp_journal_spare(void);       /* bytes the journal may use (0 = no room / no codeplug) */

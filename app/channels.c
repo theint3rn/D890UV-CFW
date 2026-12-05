@@ -53,6 +53,13 @@ static const channel_t k_builtin[] = {
     /* appended (keep the offsets above stable: test tools address built-ins as first built-in + offset) */
     { .name = "P25P2 SMPLX", .rx_hz = 445500000, .tx_hz = 445500000, .mode = CFW_MODE_P25P2, .nac = 0x293, .wacn = 0xBEE00, .sysid = 0x3C1, .slot = 1 },
     { .name = "NXDN96 SMP",  .rx_hz = 441375000, .tx_hz = 441375000, .mode = CFW_MODE_NXDN, .ran = 1, .talkgroup = 1, .nxdn96 = true },
+    /* NXDN trunking test channels (offsets 15..18): Type-C control channel = channel 1 of the plan, Type-D Home Repeater 3 */
+    { .name = "NXDN TYPE-C",  .rx_hz = 461000000, .tx_hz = 466000000, .mode = CFW_MODE_NXDN, .ran = 1, .talkgroup = 1, .trunk = true, .nxdn_sys = 1 },
+    { .name = "NXDN96 TYPE-C", .rx_hz = 461100000, .tx_hz = 466100000, .mode = CFW_MODE_NXDN, .ran = 1, .talkgroup = 1, .trunk = true, .nxdn_sys = 1, .nxdn96 = true },
+    { .name = "NXDN TYPE-D",  .rx_hz = 462000000, .tx_hz = 467000000, .mode = CFW_MODE_NXDN, .talkgroup = 1, .trunk = true, .nxdn_sys = 2, .nxdn_home = 3 },
+    { .name = "NXDN96 TYPE-D", .rx_hz = 462100000, .tx_hz = 467100000, .mode = CFW_MODE_NXDN, .talkgroup = 1, .trunk = true, .nxdn_sys = 2, .nxdn_home = 3, .nxdn96 = true },
+    /* offset 19: M17 simplex, destination ALL (empty), CAN 0 (channels.h: CAN in .ran) */
+    { .name = "M17 SMPLX",     .rx_hz = 433475000, .tx_hz = 433475000, .mode = CFW_MODE_M17, .ran = 0 },
 };
 #define N_BUILTIN ((int)(sizeof k_builtin / sizeof k_builtin[0]))
 
@@ -129,6 +136,8 @@ void channel_mode_defaults(channel_t *c)
     if(c->mode == CFW_MODE_P25P2 && !c->slot) { c->slot = 1; }
     if(c->mode == CFW_MODE_P25P2 && !c->wacn) { c->wacn = 0xBEE00; c->sysid = 0x3C1; }
     if(c->mode == CFW_MODE_DSTAR && !c->ur[0]) { strcpy(c->ur, "CQCQCQ  "); }
+    if(c->mode != CFW_MODE_NXDN) { c->nxdn_sys = 0; }
+    if(c->mode == CFW_MODE_NXDN && c->nxdn_sys == 2 && !c->nxdn_home) { c->nxdn_home = 1; }
 }
 
 static void load_codeplug(uint16_t slot, channel_t *c)

@@ -183,11 +183,13 @@ bool stockfx_alias_on(const channel_t *c)
 /* ------------------------------------------------------------------ colours (stock lists, index 0 = first) */
 uint16_t stockfx_color(uint8_t which)
 {
-    static const uint16_t k_name[7] = { C_ORANGE, C_RED, C_YELLOW, C_GREEN, C_CYAN, 0x421F, C_WHITE };
-    static const uint16_t k_std[8] = { C_WHITE, C_GREY, C_ORANGE, C_RED, C_YELLOW, C_GREEN, C_CYAN, 0x421F };   /* Black -> grey */
+    /* stock colour lists = fixed colours; White follows the theme's text colour (else unreadable on a light theme) */
+    static const uint16_t k_name[7] = { K_ORANGE, K_RED, K_YELLOW, K_GREEN, K_CYAN, 0x421F, K_WHITE };
+    static const uint16_t k_std[8] = { K_WHITE, K_GREY, K_ORANGE, K_RED, K_YELLOW, K_GREEN, K_CYAN, 0x421F };   /* Black -> grey */
     if(!cfwcp_valid()) { return which ? C_WHITE : C_CYAN; }
     uint32_t v = stockopt_opt(which ? OC_STDCOLOR : OC_CHCOLOR, 0);
-    return which ? k_std[v & 7u] : k_name[v < 7u ? v : 0];
+    uint16_t c = which ? k_std[v & 7u] : k_name[v < 7u ? v : 0];
+    return c == K_WHITE ? C_WHITE : c;
 }
 
 /* ------------------------------------------------------------------ power-on password */

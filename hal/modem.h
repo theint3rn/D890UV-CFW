@@ -34,6 +34,7 @@ typedef enum {
     CFW_MODE_DSTAR,       /* JARL D-STAR DV (GMSK) */
     CFW_MODE_NXDN,        /* NXDN 4800/9600 */
     CFW_MODE_YSF,         /* Yaesu System Fusion C4FM */
+    CFW_MODE_M17,         /* M17 (4FSK 4800 sym/s, RRC 0.5, Codec 2) */
     CFW_MODE_COUNT
 } cfw_mode_t;
 
@@ -43,6 +44,7 @@ typedef enum {
     CFW_MOD_HCPM,         /* P25 Phase 2 inbound */
     CFW_MOD_HDQPSK,       /* P25 Phase 2 outbound */
     CFW_MOD_GMSK,         /* D-STAR */
+    CFW_MOD_4FSK_RRC50,   /* 4FSK with RRC alpha 0.5 shaping: M17 */
 } cfw_mod_t;
 
 /* Air interface a proto needs; the backend configures the demodulator / modulator from this. */
@@ -61,6 +63,8 @@ typedef enum {
     CFW_VOC_AMBE2_49,     /* AMBE+2 3600x2450 (DMR, NXDN, YSF DN, P25 P2 half rate): 49 bits / 20 ms */
     CFW_VOC_IMBE_88,      /* IMBE 7200x4400 (P25 P1, YSF VW full rate): 88 bits / 20 ms */
     CFW_VOC_AMBE_DSTAR,   /* AMBE 3600x2400 (D-STAR): 49 voice bits in 72-bit FEC frame / 20 ms */
+    CFW_VOC_CODEC2_3200,  /* Codec 2 3200 (M17 voice): 64 bits / 20 ms, MCU software (voc/codec2) */
+    CFW_VOC_CODEC2_1600,  /* Codec 2 1600 (M17 voice+data): 64 bits / 40 ms (320 samples) */
     CFW_VOC_COUNT
 } cfw_vocoder_t;
 
@@ -140,6 +144,24 @@ typedef struct {
     uint32_t chan_step_hz;      /* DMR Tier III channel plan: f(lpcn) = rx_hz + (lpcn - 1) * step (default 12500) */
     uint8_t  dgid_tx;           /* YSF TX DG-ID + 1 (0 = transmit with dgid) */
     bool     nxdn96;            /* NXDN 9600 (4800 sym/s, EFR = IMBE 88-bit voice); false = NXDN48 (EHR) */
+    /* NXDN trunking: system type, Type-D Home Repeater / site, channel plan (cfw codeplug trunk system) */
+    uint8_t  nxdn_sys;          /* 0 conventional, 1 Type-C (rx_hz = control channel), 2 Type-D (rx_hz = Home Repeater) */
+    uint8_t  nxdn_home;         /* Type-D Home Repeater 1..30 (0 = 1) */
+    uint8_t  nxdn_site;         /* Type-D site code to accept, 0 = any */
+    bool     nxdn_reg;          /* Type-C: register on the control channel (trunk system flag; transmits) */
+    uint32_t chan_base_hz;      /* NXDN channel / repeater plan: f(n) = base + (n - 1) * chan_step_hz; 0 = rx_hz (Type-C
+                                 * channel 1 = the control channel, Type-D base = Home Repeater - (home - 1) * step) */
+    const uint32_t *sys_hz;     /* NXDN Type-C control channels / Type-D repeaters 1..n (RX Hz), NULL = none */
+    uint8_t  n_sys_hz;
+    uint8_t  m17_can;           /* M17 Channel Access Number 0..15; 16 = receive any (TX uses 0) */
+    char     m17_dst[10];       /* M17 destination callsign / reflector ("M17-M17 C"), "" or "ALL" = BROADCAST */
+    /* M17 options (cfw codeplug: channel vocoder + section 18 M17 settings); all 0 / "" / NULL = defaults */
+    bool     m17_1600;          /* TX Codec 2 1600 voice+data (DT 3) instead of 3200 voice (DT 2) */
+    uint8_t  m17_meta;          /* TX META: 0 off, 1 text (m17_text), 2 GNSS position from the GPS (off without a fix) */
+    uint8_t  m17_flags;         /* b0 = do not show received META text, b1 = receive any CAN (channel CAN ignored) */
+    uint8_t  m17_station;       /* GNSS station type: 0 fixed, 1 mobile, 2 handheld, 15 other */
+    char     m17_src[10];       /* M17 source callsign (may carry a suffix, "N0CALL/P"), "" = my_call */
+    const char *m17_text;       /* TX META text, <= 52 chars (NUL ended or 52 long; codeplug memory), NULL / "" = none */
 } cfw_chan_cfg_t;
 
 /* A protocol library. All callbacks run in the platform's main loop (never in an interrupt) and must

@@ -4,6 +4,14 @@
 #define CFW_STM32U5_H
 #include <stdint.h>
 
+/* HCLK = SYSCLK = PCLK1/2/3 (docs/OPTIMIZE.md "Clock"). Every divider in drivers/ derives from it. Only the stock
+ * 120 MHz keeps every peripheral identical: SPI2 to the SCT3288 runs at HCLK/32 = 3.75 MHz and SPI2's kernel clock
+ * choices (PCLK1, SYSCLK, HSI16, MSIK) give no other way to 3.75 MHz; the backlight TIM3 PSC 3 / ARR 0xFFF PWM and
+ * TIM15 / TIM4 48 kHz (HCLK / 2500) need HCLK to be a multiple of 30 MHz and 48 kHz. 144 MHz would fix the timers but
+ * not SPI2, the U575 maximum 160 MHz fixes neither (160 MHz / 48 kHz = 3333.3). */
+#ifndef CFW_HCLK
+#define CFW_HCLK 120000000u
+#endif
 #define REG32(a) (*(volatile uint32_t *)(uintptr_t)(a))
 #define REG16(a) (*(volatile uint16_t *)(uintptr_t)(a))
 #define REG8(a)  (*(volatile uint8_t  *)(uintptr_t)(a))
@@ -56,6 +64,22 @@ static inline void isb(void) { __asm volatile("isb" ::: "memory"); }
 #define FLASH_NSKEYR  REG32(FLASH_BASE_R + 0x08)
 #define FLASH_NSSR    REG32(FLASH_BASE_R + 0x20)
 #define FLASH_NSCR    REG32(FLASH_BASE_R + 0x28)
+
+/* ---- ICACHE @0x40030400 (RM0456 ch. 7): caches C-bus fetches AND data reads of the code region (flash) ---- */
+#define ICACHE_CR     REG32(0x40030400u)          /* EN b0, CACHEINV b1, WAYSEL b2 (1 = 2-way, reset value) */
+#define ICACHE_SR     REG32(0x40030404u)          /* BUSYF b0, BSYENDF b1 */
+#define ICACHE_FCR    REG32(0x4003040Cu)          /* CBSYENDF b1: clears SR.BSYENDF */
+#define ICACHE_HMONR  REG32(0x40030410u)          /* hit counter (CR.HITMEN b16) */
+#define ICACHE_MMONR  REG32(0x40030414u)          /* miss counter (CR.MISSMEN b17) */
+/* after a flash program / erase: the cache does not snoop, so codeplug / settings reads would see stale lines */
+static inline void icache_invalidate(void)
+{
+    if(!(ICACHE_CR & 1u)) { return; }
+    ICACHE_FCR = 1u << 1;                                       /* clear an old BSYENDF */
+    ICACHE_CR |= 1u << 1;                                       /* CACHEINV */
+    for(uint32_t n = 0; n < 100000u && !(ICACHE_SR & (1u << 1)); n++) { }   /* BSYENDF: done */
+}
+void icache_on(void);                       /* drivers/clock.c */
 
 /* ---- GPIO ---- */
 #define GPIOA 0x42020000u

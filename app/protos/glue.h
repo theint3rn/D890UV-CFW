@@ -69,6 +69,9 @@ uint32_t cfw_crypt_iv(void);                 /* 32 fresh bits for an IV */
 /* stock NX Setting / NX Talk Group (app/stockcp.c; weak defaults = off / allowed) */
 bool cfw_nxdn_any_ran(void);                 /* NXDN Moni on with Moni RAN "Any": receive every RAN */
 bool cfw_nxdn_tx_forbidden(uint32_t group);  /* NX Talk Group entry with TxForbid */
+/* trunking TX (app/radio.c; weak default = not held): a trunked proto asks for its own key-ups (pf->request_tx: link
+ * request, then the voice call once granted) and must only do so while the user still holds PTT */
+bool cfw_ptt_held(void);
 
 /* space-padded fixed callsign field */
 static inline void call_field(char *dst, const char *src, size_t n)

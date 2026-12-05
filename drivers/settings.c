@@ -116,6 +116,7 @@ bool settings_save(uint32_t version, const void *buf, uint32_t len)
         program_qw(a + sizeof hdr + o, w);
     }
     FLASH_NSCR = 1u << 31;                                     /* lock */
+    icache_invalidate();                                       /* the cache does not see flash writes */
     irq_restore(p);
     walk(version, &h);
     return h && h->len == len && memcmp(h + 1, buf, len) == 0;

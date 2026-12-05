@@ -69,7 +69,7 @@ static void init(void)
     (void)RCC_APB1ENR1;
     for(int p = 10; p <= 11; p++) { gpio_af(GPIOC, p, 8); gpio_mode(GPIOC, p, GPIO_AF, PULL_UP); }
     U4(0x00) = 0;
-    U4(0x0C) = (120000000u + 57600u) / 115200u;
+    U4(0x0C) = (CFW_HCLK + 57600u) / 115200u;
     U4(0x04) = 0; U4(0x08) = 0;
     U4(0x00) = (1u << 5) | (1u << 3) | (1u << 2) | 1u;              /* RXNEIE, TE, RE, UE */
     nvic_enable(64);

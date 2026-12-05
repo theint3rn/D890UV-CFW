@@ -30,11 +30,16 @@ static float c4fm(float t)            /* RC 0.2 x pi f T / sin(pi f T), inverse 
     return 2 * acc * fmax / (float)steps;
 }
 
+#ifndef CFW_HOST
+#include "dsp_mod_gmsk.h"
+_Static_assert(DSP_MOD_TAB == 129, "dsp_mod_gmsk.h was made for DSP_MOD_RES 16 / DSP_MOD_SPAN 4");
+#else
 static float gmsk(float t)
 {
     float k = (float)M_PI * 0.5f * sqrtf(2.0f / logf(2.0f));
     return 0.5f * (erff(k * (t + 0.5f)) - erff(k * (t - 0.5f)));
 }
+#endif
 
 static float level_of(dsp_mode_t m, uint8_t s)
 {
@@ -51,12 +56,21 @@ void dsp_mod_init(dsp_mod_t *m, dsp_mode_t mode, uint32_t fs)
     const dsp_mode_info_t *mi = dsp_mode_info(mode);
     m->step = (float)mi->sym_rate / (float)fs;
     m->unit = mi->outer_hz / (mi->levels == 4 ? 3.0f : 1.0f);
+#ifndef CFW_HOST
+    if(mi->filter == DSP_F_GAUSS) {                   /* final (normalised) table, same bits as computed */
+        memcpy(m->tab, k_gmsk_tab_bits, sizeof m->tab);
+        return;
+    }
+#endif
     for(int i = 0; i < DSP_MOD_TAB; i++) {
         float t = (float)(i - DSP_MOD_SPAN * DSP_MOD_RES) / DSP_MOD_RES;
         float v;
         if(mode == DSP_MODE_P25P2) { v = (t >= 0 && t < 1) ? 1.0f - cosf(2.0f * (float)M_PI * t) : 0; }  /* 1RC */
         else if(mi->filter == DSP_F_RRC) { v = rrc(t, 0.2f); }
+        else if(mi->filter == DSP_F_RRC50) { v = rrc(t, 0.5f); }
+#ifdef CFW_HOST
         else if(mi->filter == DSP_F_GAUSS) { v = gmsk(t); }
+#endif
         else { v = c4fm(t); }
         m->tab[i] = v;
     }

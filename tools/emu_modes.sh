@@ -22,3 +22,4 @@ run p25p2   9 p25p2_call.sym 6000 2
 run dstar  10 dstar_call.sym 4800 2
 run nxdn   11 nxdn_call.sym  2400 2.5
 run ysf    12 ysf_call.sym   4800 6.5
+run m17    19 m17_call.sym   4800 3.5

@@ -31,11 +31,14 @@ typedef enum {
     DSP_MODE_NXDN96,       /* 4FSK 4800 sym/s, RRC 0.2, +/-2400 / +/-800 Hz */
     DSP_MODE_DSTAR,        /* GMSK 4800 bit/s BT 0.5, h 0.5, +/-1200 Hz */
     DSP_MODE_P25P2,        /* H-DQPSK 6000 sym/s, discriminator integrate-and-dump */
+    DSP_MODE_M17,          /* 4FSK 4800 sym/s, RRC 0.5, +/-2400 / +/-800 Hz */
     DSP_MODE_COUNT
 } dsp_mode_t;
 
 #define DSP_MAX_TAPS   97
 #define DSP_HIST       32
+#define DSP_XH         148          /* MF input ring: >= DSP_HIST + 12 (half a symbol at 10 sps + 2) + DSP_MAX_TAPS */
+#define DSP_REBASE     1024         /* sample index kept below 2 x this (float timing precision) */
 #define DSP_MAX_SYNC   48
 
 typedef struct {
@@ -49,7 +52,7 @@ typedef struct {
     struct { uint64_t bits; uint8_t len; } sync[8];   /* len in symbols; dibits / bits MSB first */
 } dsp_mode_info_t;
 
-enum { DSP_F_RRC = 0, DSP_F_ID = 1, DSP_F_GAUSS = 2 };
+enum { DSP_F_RRC = 0, DSP_F_ID = 1, DSP_F_GAUSS = 2, DSP_F_RRC50 = 3 };   /* RRC = alpha 0.2, RRC50 = alpha 0.5 */
 
 const dsp_mode_info_t *dsp_mode_info(dsp_mode_t m);
 
@@ -70,10 +73,15 @@ typedef struct {
     /* matched filter */
     float    taps[DSP_MAX_TAPS];
     uint16_t ntaps;
-    float    xr[DSP_MAX_TAPS];  /* FIR delay line (circular) */
-    uint16_t xi;
+    /* FIR input history by MF sample index (ring of DSP_XH, mirrored: xh[i] == xh[i + DSP_XH], so a filter reads
+     * ntaps contiguous samples). The MF output is computed only at the indices the timing loop reads (interp), with
+     * the same products in the same order as a filter run on every sample: bit-exact, ~sps/4 x less work. */
+    float    xh[2 * DSP_XH];
+    uint16_t xw;                /* slot of the next input sample */
+    int32_t  mf_i[4];           /* small cache of computed MF outputs (index, value) */
+    float    mf_v[4];
+    uint8_t  mf_w;
     /* timing */
-    float    yr[DSP_HIST];      /* MF output history */
     uint32_t n;                 /* MF samples so far */
     float    t_next;            /* next strobe time (in MF samples) */
     float    t_int;             /* loop integrator (samples / symbol correction) */
@@ -85,8 +93,15 @@ typedef struct {
     float    mabs, mavg;        /* coarse estimates before lock */
     bool     locked;
     uint32_t since_sync;        /* symbols since the last sync */
-    float    sr[DSP_MAX_SYNC];  /* last strobes (raw) for the correlator */
+    float    sr[2 * DSP_MAX_SYNC];  /* last strobes (raw) for the correlator; mirrored (sr[i] == sr[i + DSP_MAX_SYNC])
+                                     * so a sync-length window is contiguous */
     uint8_t  sri;
+    /* sync-word levels (+-1 / +-3, from dsp_init) and their sums, so the per-strobe correlator does no bit
+     * unpacking; same values and summation order as before (bit-exact) */
+    int8_t   slv[8][24];        /* sync words are at most 24 symbols */
+    float    ssp[8], sspp[8];
+    int8_t   sneg[8];           /* sync word k is the exact inverse of word sneg[k] (< k), -1 = none: its correlation
+                                 * sum is the negated one (IEEE: exact), DMR has 4 such pairs */
     /* stats */
     float    evm;               /* mean square error to the nearest level (level units^2) */
     uint32_t syms, syncs;

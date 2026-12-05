@@ -67,13 +67,13 @@ The second command only prints the GDB-server command line.
 
 Five wires: **SWDIO, SWCLK, NRST, GND, VTref**. Optionally SWO.
 
-| Signal | J-Link 20-pin | EDU Mini 10-pin | D890UV (STM32U575) | D168UV (AT32F403A) |
+| Signal | J-Link 20-pin | EDU Mini 10-pin | D890UV (STM32U575VIT6, LQFP100 pin) | D168UV (AT32F403AVGT7, LQFP100 pin) |
 |---|---|---|---|---|
-| VTref (sense only) | 1 | 1 | 3.3 V rail (VDD) | 3.3 V rail (VDD) |
-| SWDIO | 7 | 2 | PA13 | PA13 (= **PF1 key**) |
-| SWCLK | 9 | 4 | PA14 (= **PF2 key**) | PA14 (= **PF2 key**) |
-| nRESET | 15 | 10 | NRST | NRST |
-| GND | 4/6/8/…/20 | 3/5/9 | GND (shield / battery −) | GND |
+| VTref (sense only) | 1 | 1 | 3.3 V rail (VDD, e.g. pin 75) | 3.3 V rail (VDD_2, pin 75) |
+| SWDIO | 7 | 2 | PA13, pin 72 | PA13, pin 72 (= **PF1 key**) |
+| SWCLK | 9 | 4 | PA14, pin 76 (= **PF2 key**) | PA14, pin 76 (= **PF2 key**) |
+| nRESET | 15 | 10 | NRST, pin 14 | NRST, pin 14 |
+| GND | 4/6/8/…/20 | 3/5/9 | GND (VSS pin 74, shield / battery −) | GND (VSS_2 pin 74) |
 | SWO (optional) | 13 | 6 | PB3 (also the RF 3-wire SCK: leave unconnected) | PB3 (RF bus too: leave unconnected) |
 
 ### Finding the pads
@@ -81,11 +81,35 @@ Five wires: **SWDIO, SWCLK, NRST, GND, VTref**. Optionally SWO.
 There are no published test-point maps for these boards, and none were found in the packages here. Do not guess:
 probing a wrong pad on a powered radio can kill it.
 
-1. Read the MCU marking. D890: STM32U575 + package letter, e.g. **V** = LQFP100, **Z** = LQFP144. D168:
-   AT32F403A**V**GT7 = LQFP100. The firmware uses port E, so both are at least 100-pin.
-2. Look up the pin numbers in the datasheet for that package: ST DS13737 (STM32U575), Artery AT32F403A datasheet.
-   For a 100-pin package laid out like STM32F1/F4 LQFP100, these are usually **NRST = pin 14, PA13 = pin 72,
-   PA14 = pin 76**. **Verify them in the datasheet** for the exact part: U5 pinouts differ from older STM32 parts.
+1. Read the MCU marking (done for both units: D890 STM32U575**V**IT6, D168 AT32F403A**V**GT7, both LQFP100).
+   Re-check on any other unit: a different package letter means different pin numbers.
+2. Look up the pin numbers in the datasheet for that package.
+   - **D168UV, AT32F403AVGT7 (LQFP100), chip marking confirmed by the user; pins checked in the Artery datasheet**
+     (`D890UV/datasheets/AT32F403A_datasheet_EN.pdf`, pin definition table, LQFP100 column):
+
+     | Pin | Signal | Neighbours |
+     |---|---|---|
+     | 14 | NRST | 13 OSC_OUT, 15 PC0 |
+     | 72 | PA13 / JTMS-SWDIO | 71 PA12, 73 not connected |
+     | 76 | PA14 / JTCK-SWCLK | 75 VDD_2, 77 PA15 |
+     | 74 / 75 | VSS_2 / VDD_2 | GND / 3.3 V right next to SWCLK: handy for GND and VTref |
+     | 94 | BOOT0 | leave alone |
+
+     Other VDD pins 11, 28, 50, 100; VSS 10, 27, 49, 99.
+   - **D890UV, STM32U575VIT6 (LQFP100, no SMPS), chip marking confirmed by the user; pins checked in ST DS13737
+     Rev 10** (`D890UV/datasheets/DS_stm32u575zg.pdf`, Figure 15 "LQFP100 pinout" and the pin table, LQFP100
+     column; the LQFP100 SMPS variant has the same numbers for these pins):
+
+     | Pin | Signal | Neighbours |
+     |---|---|---|
+     | 14 | NRST | 13 PH1-OSC_OUT, 15 PC0 |
+     | 72 | PA13 / JTMS-SWDIO | 71 PA12, 73 VDDUSB |
+     | 76 | PA14 / JTCK-SWCLK | 75 VDD, 77 PA15 (JTDI) |
+     | 74 / 75 | VSS / VDD | GND / 3.3 V right next to SWCLK, as on the D168 |
+     | 94 | PH3-BOOT0 | leave alone |
+
+     Difference from the D168: pin 73 is **VDDUSB** (powered), not unconnected. Do not bridge it to SWDIO (72).
+     Other VDD 11, VSS 10.
 3. With the radio **unpowered** (battery off), put one meter probe on the MCU pin. Use a sharp needle on the pin
    foot, not the pad between pins. Walk the other probe over the nearby test points, vias and the programming /
    accessory connector pads until it beeps (< 1 Ω). A beep through a ~1–10 kΩ resistor to a key pad is the side

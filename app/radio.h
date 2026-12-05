@@ -46,6 +46,7 @@ void radio_toggle_vfo(void);
 void radio_set_vfo_freq(uint32_t hz);
 void radio_set_mode(cfw_mode_t m); /* works in memory and VFO mode */
 void radio_cycle_mode(int dir);
+cfw_vocoder_t radio_tx_vocoder(cfw_mode_t m);
 void radio_chan_cfg(cfw_chan_cfg_t *cfg);
 uint32_t radio_tx_hz(const channel_t *c);  /* effective TX frequency (talkaround = RX frequency) */
 bool radio_is_simplex(const channel_t *c);

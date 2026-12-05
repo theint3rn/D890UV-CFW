@@ -20,7 +20,7 @@ static uint8_t s_sw0;                          /* shadow of chip 0's reg 0x52 ou
 
 static inline void bitdelay(void)              /* stock FUN_080e2c28: ~5-iteration spin */
 {
-    for(volatile int i = 0; i < 5; i++) { }
+    for(volatile int i = 0; i < (int)(5u * CFW_HCLK / 120000000u); i++) { }
 }
 
 static void cs(int chip, bool active)

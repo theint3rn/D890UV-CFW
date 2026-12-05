@@ -25,6 +25,13 @@ static uint32_t dec(const char *t)
     return v;
 }
 
+/* stock column as a decimal number, dflt when the codeplug holds the stock default (cfwcp_stock_value false) */
+static uint32_t col_dec(int table, int col, uint32_t dflt)
+{
+    char b[48];
+    return cfwcp_stock_value(table, col, b, sizeof b) ? dec(b) : dflt;
+}
+
 static int32_t sdec(const char *t)
 {
     while(*t == ' ') { t++; }
@@ -520,24 +527,24 @@ static void aprs_load(void)
     char b[48];
     so_aprs_t *a = &s_aprs;
     memset(a, 0, sizeof *a);
-    a->manual_s = (uint16_t)(cfwcp_stock_value(SO_T_APRS, 0, b, sizeof b) ? dec(b) : 0);
-    a->auto_s = (uint16_t)(cfwcp_stock_value(SO_T_APRS, 1, b, sizeof b) ? dec(b) : 0);
+    a->manual_s = (uint16_t)(col_dec(SO_T_APRS, 0, 0));
+    a->auto_s = (uint16_t)(col_dec(SO_T_APRS, 1, 0));
 #if defined(CFW_BOARD_D168UV)
     const uint32_t fixed_dflt = 1, tossid_dflt = 1;                  /* D168UV CPS defaults */
 #else
     const uint32_t fixed_dflt = 0, tossid_dflt = 0;
 #endif
-    a->fixed = (cfwcp_stock_value(SO_T_APRS, 3, b, sizeof b) ? dec(b) : fixed_dflt) != 0;
+    a->fixed = (col_dec(SO_T_APRS, 3, fixed_dflt)) != 0;
     bool pos_set = false;                                             /* any position column differs from 23 N 113 E */
     for(int c = 4; c <= 11; c++) { pos_set = pos_set || cfwcp_stock_value(SO_T_APRS, c, b, sizeof b); }
     if(!pos_set) { a->fixed = false; }      /* the stock placeholder position is never beaconed (D168UV default: on) */
-    uint32_t latd = cfwcp_stock_value(SO_T_APRS, 4, b, sizeof b) ? dec(b) : 23u;     /* stock defaults 23 N 113 E */
-    uint32_t latm = cfwcp_stock_value(SO_T_APRS, 5, b, sizeof b) ? dec(b) : 0;
-    uint32_t latf = cfwcp_stock_value(SO_T_APRS, 6, b, sizeof b) ? dec(b) : 0;
+    uint32_t latd = col_dec(SO_T_APRS, 4, 23u);     /* stock defaults 23 N 113 E */
+    uint32_t latm = col_dec(SO_T_APRS, 5, 0);
+    uint32_t latf = col_dec(SO_T_APRS, 6, 0);
     bool south = cfwcp_stock_value(SO_T_APRS, 7, b, sizeof b) && dec(b) != 0;
-    uint32_t lond = cfwcp_stock_value(SO_T_APRS, 8, b, sizeof b) ? dec(b) : 113u;
-    uint32_t lonm = cfwcp_stock_value(SO_T_APRS, 9, b, sizeof b) ? dec(b) : 0;
-    uint32_t lonf = cfwcp_stock_value(SO_T_APRS, 10, b, sizeof b) ? dec(b) : 0;
+    uint32_t lond = col_dec(SO_T_APRS, 8, 113u);
+    uint32_t lonm = col_dec(SO_T_APRS, 9, 0);
+    uint32_t lonf = col_dec(SO_T_APRS, 10, 0);
     bool west = cfwcp_stock_value(SO_T_APRS, 11, b, sizeof b) && dec(b) != 0;
     /* minutes = MinInt + MinMark / 100 */
     a->lat_e7 = (int32_t)(latd * 10000000u + (latm * 100u + latf % 100u) * 10000u / 6u) * (south ? -1 : 1);
@@ -545,7 +552,7 @@ static void aprs_load(void)
     /* text fields: "" / 0 = not set in the codeplug (the stock defaults APAT81 / BG6LKT / "/[" / WIDE1-1,WIDE2-1 /
      * APRSCN are not stored by the CPS): the cfw keeps its own (APZCFW, radio callsign, "/>", WIDE1-1, "cfw CALL") */
     if(cfwcp_stock_value(SO_T_APRS, 48, b, sizeof b) && b[0]) { copy_trim(a->tocall, b, sizeof a->tocall); }
-    a->tocall_ssid = (uint8_t)((cfwcp_stock_value(SO_T_APRS, 49, b, sizeof b) ? dec(b) : tossid_dflt) & 15u);
+    a->tocall_ssid = (uint8_t)((col_dec(SO_T_APRS, 49, tossid_dflt)) & 15u);
     if(cfwcp_stock_value(SO_T_APRS, 50, b, sizeof b) && b[0]) { copy_trim(a->call, b, sizeof a->call); }
     a->ssid = (uint8_t)(cfwcp_stock_value(SO_T_APRS, 51, b, sizeof b) ? dec(b) & 15u : 0);
     if(cfwcp_stock_value(SO_T_APRS, 52, b, sizeof b) && b[0]) { a->sym_table = b[0]; }

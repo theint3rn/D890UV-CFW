@@ -23,6 +23,9 @@ bool  modem_active(void);                    /* a digital proto is running */
 const char *modem_backend_name(void);
 
 void  modem_ptt(bool down, const cfw_tx_req_t *req);
+/* a key-up a proto asked for (pf->request_tx, NXDN trunking): the app checks it like PTT (band, safety, digital TX
+ * built in). Weak default in modem.c: refused. */
+bool  modem_tx_permitted(uint32_t tx_hz);
 bool  modem_transmitting(void);
 void  modem_poll(void);                      /* main loop, every pass */
 void  modem_tick(void);                      /* every 10 ms */

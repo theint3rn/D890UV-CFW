@@ -26,7 +26,7 @@ void gps_uart_hw_init(void)
     (void)RCC_APB1ENR1;
     for(int pin = 2; pin <= 3; pin++) { gpio_af(GPIOA, pin, 7); gpio_mode(GPIOA, pin, GPIO_AF, PULL_DOWN); }
     U2(0x00) = 0;
-    U2(0x0C) = (120000000u + 4800u) / 9600u;
+    U2(0x0C) = (CFW_HCLK + 4800u) / 9600u;
     U2(0x04) = 0;
     U2(0x08) = 0;
     U2(0x00) = (1u << 5) | (1u << 3) | (1u << 2) | 1u;              /* RXNEIE, TE, RE, UE */

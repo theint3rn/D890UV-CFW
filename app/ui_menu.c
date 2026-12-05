@@ -18,6 +18,7 @@
 #include "gps.h"
 #include "aprs.h"
 #include "sig.h"
+#include "theme.h"
 
 #define ROW_H   11
 #define TOP_Y   12
@@ -508,13 +509,13 @@ static void sc_select(int i)
 static const um_scr_t k_scan = { "SCAN", sc_count, sc_item, sc_select, NULL, NULL, sc_help };
 
 /* ------------------------------------------------------------------ settings */
-enum { ST_POWER = RS_COUNT, ST_KEYS, ST_BATT = ST_KEYS + RK_COUNT, ST_DATE, ST_TIME, ST_ENC, ST_SMSF, ST_N };
+enum { ST_POWER = RS_COUNT, ST_KEYS, ST_THEME = ST_KEYS + RK_COUNT, ST_BATT, ST_DATE, ST_TIME, ST_ENC, ST_SMSF, ST_N };
 static const char *const k_pwr[] = { "Low", "Mid", "High", "Turbo" };
 static const char *s_kf_names[KF_COUNT];
 static int s_set_id;
 
 static int st_slot(int i) { return i - ST_KEYS; }
-static bool st_visible(int i) { return i < ST_KEYS || i >= ST_BATT || rset_key_slot_name(st_slot(i)); }
+static bool st_visible(int i) { return i < ST_KEYS || i >= ST_THEME || rset_key_slot_name(st_slot(i)); }
 static int st_map(int i)                    /* visible row -> id */
 {
     for(int id = 0, k = 0; id < ST_N; id++) { if(st_visible(id)) { if(k == i) { return id; } k++; } }
@@ -528,6 +529,7 @@ static void st_item(int i, char *l, char *v)
     if(id < RS_COUNT) { fmt_s(l, rset_def((rs_id_t)id)->label); fmt_s(v, rset_text((rs_id_t)id)); return; }
     if(id == ST_POWER) { fmt_s(l, "TX power"); fmt_s(v, k_pwr[radio_tx_power()]); return; }
     if(id == ST_BATT) { fmt_s(l, "Battery"); fmt_s(v, rset_batt_percent() ? "Percent" : "Icon"); return; }
+    if(id == ST_THEME) { fmt_s(l, "Theme"); fmt_s(v, theme_name(theme_active())); return; }
     if(id == ST_ENC) { fmt_s(l, "Encryption"); fmt_s(v, rset_encryption() ? "On" : "Off"); return; }
     if(id == ST_SMSF) { fmt_s(l, "SMS format"); fmt_s(v, rset_sms_mformat() ? "M-SMS" : "cfw"); return; }
     if(id == ST_DATE || id == ST_TIME) {
@@ -551,6 +553,7 @@ static const char *st_help(int i)
     if(id == ST_POWER) { return g_radio.vfo ? "VFO TX power" : "this channel's TX power"; }
     if(id == ST_DATE || id == ST_TIME) { return "RTC (battery backed)"; }
     if(id == ST_BATT) { return "status bar display"; }
+    if(id == ST_THEME) { return theme_custom_ok() ? "colours; Custom = CPS theme" : "colours (Custom: from the CPS)"; }
     if(id == ST_ENC) { return "privacy keys - not on ham bands"; }
     if(id == ST_SMSF) { return "SMS TX format (RX: both)"; }
     return "side key function";
@@ -560,6 +563,10 @@ static void set_rs(int v) { rset_set((rs_id_t)s_set_id, (uint8_t)v); if(s_set_id
 static const char *const k_smsf[] = { "cfw", "M-SMS" };
 static const char *const k_batt[] = { "Icon", "Percent" };
 static void set_batt(int v) { rset_set_batt_percent(v == 1); }
+/* theme list: the presets, then Custom only when the codeplug has a valid theme record */
+static const char *s_th_names[TH_SEL_N];
+static int th_sel_of(int v) { return v + TH_SEL_DEFAULT < TH_SEL_N ? v + TH_SEL_DEFAULT : TH_SEL_CUSTOM; }
+static void set_theme(int v) { rset_set_theme(th_sel_of(v)); }
 static void set_smsf(int v) { rset_set_sms_mformat(v == 1); }
 static void set_pwr(int v) { radio_set_power((uint8_t)v); }
 static void set_key(int v) { rset_set_key(st_slot(s_set_id), (uint8_t)v); }
@@ -615,6 +622,11 @@ static void st_select(int i)
         choose("TX POWER", k_pwr, 4, radio_tx_power(), set_pwr);
     } else if(id == ST_BATT) {
         choose("BATTERY", k_batt, 2, rset_batt_percent() ? 1 : 0, set_batt);
+    } else if(id == ST_THEME) {
+        int n = 0, cur = 0;
+        for(int k = TH_SEL_DEFAULT; k < TH_SEL_N; k++) { if(theme_active() == k) { cur = n; } s_th_names[n++] = theme_name(k); }
+        if(theme_custom_ok()) { if(theme_active() == TH_SEL_CUSTOM) { cur = n; } s_th_names[n++] = theme_name(TH_SEL_CUSTOM); }
+        choose("THEME", s_th_names, n, cur, set_theme);
     } else if(id == ST_DATE) {
         numed("DATE", "year month day", 8, "####-##-##", false, date_done);
     } else if(id == ST_TIME) {
@@ -957,13 +969,13 @@ void um_draw(void)
         l[0] = v[0] = 0;
         scr->item(i, l, v);
         bool s = i == *sel;
-        uint16_t bg = s ? C_CYAN : C_BLACK, fg = s ? C_BLACK : C_WHITE;
+        uint16_t bg = s ? C_HL : C_BLACK, fg = s ? C_HL_TXT : C_WHITE;
         int y = TOP_Y + r * ROW_H;
         gfx_rect(0, y, LCD_W, ROW_H, bg);
         int vw = gfx_text_width(v, 1), maxl = (LCD_W - 8 - vw - (vw ? 4 : 0)) / 6;
         if((int)strlen(l) > maxl) { l[maxl > 0 ? maxl : 0] = 0; }
         gfx_text(3, y + 2, l, fg, bg, 1);
-        if(vw) { gfx_text(LCD_W - 3 - vw, y + 2, v, s ? C_BLACK : C_CYAN, bg, 1); }
+        if(vw) { gfx_text(LCD_W - 3 - vw, y + 2, v, s ? C_HL_TXT : C_CYAN, bg, 1); }
     }
     if(n > ROWS) {                                     /* scroll bar */
         int hgt = ROWS * ROW_H, bh = hgt * ROWS / n, by = TOP_Y + hgt * *top / n;

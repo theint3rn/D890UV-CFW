@@ -139,6 +139,15 @@ void msgs_import(const msgs_store_t *m)
 /* DMR SMS from proto_dmr (hal/modem.c data hook, type 1) */
 void modem_data_hook(uint8_t type, const uint8_t *d, size_t n)
 {
+    if(type == 2 && n >= 20) {                       /* M17 packet SMS (proto_m17.c): src[10] dst[10] text */
+        uint8_t t[66];
+        int k = 0;
+        for(int i = 0; i < 10 && d[i] && k < 10; i++) { t[k++] = d[i]; }
+        t[k++] = ':'; t[k++] = ' ';
+        for(size_t i = 20; i < n && k < (int)sizeof t; i++) { t[k++] = d[i]; }
+        sms_rx(0, 0, true, t, k);
+        return;
+    }
     if(type != 1 || n < 7) { return; }
     uint32_t src = (uint32_t)d[0] << 16 | (uint32_t)d[1] << 8 | d[2];
     uint32_t dst = (uint32_t)d[3] << 16 | (uint32_t)d[4] << 8 | d[5];

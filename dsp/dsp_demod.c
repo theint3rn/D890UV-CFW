@@ -24,6 +24,10 @@ static const dsp_mode_info_t k_modes[DSP_MODE_COUNT] = {
     [DSP_MODE_NXDN96] = { "NXDN96", 4800, 4, DSP_F_RRC,   2400.0f, 1, false, { { 0xCDF59ull, 10 } } },
     [DSP_MODE_DSTAR]  = { "DSTAR",  4800, 2, DSP_F_GAUSS, 1200.0f, 2, false, { { 0xAAB468ull, 24 }, { 0x7650ull, 15 } } },
     [DSP_MODE_P25P2]  = { "P25P2",  6000, 4, DSP_F_ID,    2250.0f, 1, false, { { 0x575D57F7FFull, 20 } } },
+    /* M17: last 8 preamble symbols (+3 -3 ...) + LSF sync, stream sync, packet sync (M17 spec 2.1.1). The stream
+     * sync is the inverse of the LSF sync and the packet sync the inverse of BERT: polarity from opts only */
+    [DSP_MODE_M17]    = { "M17",    4800, 4, DSP_F_RRC50, 2400.0f, 3, true,
+                          { { 0x777755F7ull, 16 }, { 0xFF5Dull, 8 }, { 0x75FFull, 8 } } },
 };
 
 const dsp_mode_info_t *dsp_mode_info(dsp_mode_t m) { return (unsigned)m < DSP_MODE_COUNT ? &k_modes[m] : NULL; }
@@ -104,6 +108,7 @@ void dsp_init(dsp_demod_t *d, dsp_mode_t mode, uint32_t fs_in, const dsp_opts_t 
     d->sps = (float)d->fs / (float)d->mi->sym_rate;
     switch(d->mi->filter) {
     case DSP_F_RRC:   d->ntaps = (uint16_t)rrc_taps(d->taps, d->sps, 0.2f, 8); break;
+    case DSP_F_RRC50: d->ntaps = (uint16_t)rrc_taps(d->taps, d->sps, 0.5f, 8); break;
     case DSP_F_GAUSS: d->ntaps = (uint16_t)gauss_taps(d->taps, d->sps, 0.5f, 3); break;
     default:          d->ntaps = (uint16_t)boxcar_taps(d->taps, d->sps); break;
     }
@@ -122,6 +127,24 @@ void dsp_init(dsp_demod_t *d, dsp_mode_t mode, uint32_t fs_in, const dsp_opts_t 
 #endif
     d->mabs = 0;
     d->evm = 1.0f;
+    for(int k = 0; k < 4; k++) { d->mf_i[k] = -1; }
+    for(int k = 0; k < d->mi->nsync; k++) {
+        float sp = 0, spp = 0;
+        for(int i = 0; i < d->mi->sync[k].len; i++) {
+            float p = sync_level(d->mi, k, i);
+            d->slv[k][i] = (int8_t)p;
+            sp += p; spp += p * p;
+        }
+        d->ssp[k] = sp;
+        d->sspp[k] = spp;
+        d->sneg[k] = -1;
+        for(int j = 0; j < k && d->sneg[k] < 0; j++) {
+            if(d->mi->sync[j].len != d->mi->sync[k].len) { continue; }
+            bool inv = true;
+            for(int i = 0; i < d->mi->sync[k].len && inv; i++) { inv = d->slv[j][i] == -d->slv[k][i]; }
+            if(inv) { d->sneg[k] = (int8_t)j; }
+        }
+    }
 }
 
 int dsp_quality(const dsp_demod_t *d)
@@ -130,13 +153,28 @@ int dsp_quality(const dsp_demod_t *d)
     return q < 0 ? 0 : q > 100 ? 100 : (int)q;
 }
 
-static float interp(const dsp_demod_t *d, float t)
+/* matched-filter output at MF sample index i (i <= newest): sum over t of taps[t] * x[i - t], x = 0 before the start */
+static float mf_at(dsp_demod_t *d, uint32_t i)
+{
+    for(int k = 0; k < 4; k++) { if(d->mf_i[k] == (int32_t)i) { return d->mf_v[k]; } }
+    int p = (int)d->xw - 1 - (int)(d->n - 1u - i);        /* slot of sample i (i is at most ~44 samples old) */
+    while(p < 0) { p += DSP_XH; }
+    const float *xp = &d->xh[p + DSP_XH], *tp = d->taps;
+    float acc = 0;
+    for(uint32_t t = 0; t < d->ntaps; t++) { acc += tp[t] * xp[-(int32_t)t]; }
+    d->mf_i[d->mf_w] = (int32_t)i;
+    d->mf_v[d->mf_w] = acc;
+    d->mf_w = (uint8_t)((d->mf_w + 1u) & 3u);
+    return acc;
+}
+
+static float interp(dsp_demod_t *d, float t)
 {
     /* t in MF sample time, must be within the history */
     float fl = floorf(t);
     uint32_t i0 = (uint32_t)fl;
     float fr = t - fl;
-    float y0 = d->yr[i0 % DSP_HIST], y1 = d->yr[(i0 + 1) % DSP_HIST];
+    float y0 = mf_at(d, i0), y1 = mf_at(d, i0 + 1);
     return y0 + fr * (y1 - y0);
 }
 
@@ -144,15 +182,22 @@ static float interp(const dsp_demod_t *d, float t)
 static void sync_check(dsp_demod_t *d)
 {
     const dsp_mode_info_t *mi = d->mi;
+    int ylen = -1;
+    float sy = 0, syy = 0, syp_of[8];
     for(int s = 0; s < mi->nsync; s++) {
         int len = mi->sync[s].len;
         if(d->since_sync < (uint32_t)len && d->syncs) { continue; }
-        float sy = 0, sp = 0, syy = 0, spp = 0, syp = 0;
-        for(int i = 0; i < len; i++) {
-            float y = d->sr[(d->sri + DSP_MAX_SYNC - len + i) % DSP_MAX_SYNC];
-            float p = sync_level(mi, s, i);
-            sy += y; sp += p; syy += y * y; spp += p * p; syp += y * p;
+        const float *yw = &d->sr[d->sri + DSP_MAX_SYNC - len];     /* oldest .. newest, contiguous (mirror) */
+        const int8_t *lv = d->slv[s];
+        if(len != ylen) {                         /* window sums depend on the length only (DMR: 8 words of 24) */
+            sy = 0; syy = 0;
+            for(int i = 0; i < len; i++) { float y = yw[i]; sy += y; syy += y * y; }
+            ylen = len;
         }
+        float sp = d->ssp[s], spp = d->sspp[s], syp = 0;
+        if(d->sneg[s] >= 0) { syp = -syp_of[d->sneg[s]]; }   /* the pair word was correlated just before */
+        else { for(int i = 0; i < len; i++) { syp += yw[i] * (float)lv[i]; } }
+        syp_of[s] = syp;
         float n = (float)len;
         float cyy = syy - sy * sy / n, cpp = spp - sp * sp / n, cyp = syp - sy * sp / n;
         if(cyy <= 0 || cpp <= 0) { continue; }
@@ -165,8 +210,8 @@ static void sync_check(dsp_demod_t *d)
             float g = cyp / cpp, dc = (sy - g * sp) / n;
             bool exact = true;
             for(int i = 0; i < len && exact; i++) {
-                float y = d->sr[(d->sri + DSP_MAX_SYNC - len + i) % DSP_MAX_SYNC];
-                float yn = (y - dc) / g, p = sync_level(mi, s, i);
+                float y = yw[i];
+                float yn = (y - dc) / g, p = (float)lv[i];
                 float q = mi->levels == 2 ? (yn > 0 ? 1.0f : -1.0f)
                         : (yn >= 2.0f ? 3.0f : yn >= 0 ? 1.0f : yn >= -2.0f ? -1.0f : -3.0f);
                 exact = q == p;
@@ -244,7 +289,8 @@ static int strobe(dsp_demod_t *d, float y, float mid, uint8_t *sym, int8_t *soft
 
     /* sync / lock */
     d->sr[d->sri] = y;
-    d->sri = (uint8_t)((d->sri + 1) % DSP_MAX_SYNC);
+    d->sr[d->sri + DSP_MAX_SYNC] = y;
+    d->sri = (uint8_t)(d->sri + 1u == DSP_MAX_SYNC ? 0u : d->sri + 1u);
     d->since_sync++;
     sync_check(d);
     if(d->since_sync > d->mi->sym_rate * 2u) { d->locked = false; }
@@ -279,17 +325,20 @@ size_t dsp_process(dsp_demod_t *d, const float *x, size_t n, uint8_t *sym, int8_
         d->dacc = 0; d->dcnt = 0;
         /* inverse de-emphasis: x + tau * dx/dt */
         if(d->de_on) { float u = v + d->de_a * (v - d->de_prev); d->de_prev = v; v = u; }
-        /* matched filter */
-        d->xr[d->xi] = v;
-        float acc = 0;
-        uint16_t j = d->xi;
-        for(uint16_t t = 0; t < d->ntaps; t++) {
-            acc += d->taps[t] * d->xr[j];
-            j = j ? (uint16_t)(j - 1) : (uint16_t)(d->ntaps - 1);
-        }
-        d->xi = (uint16_t)((d->xi + 1) % d->ntaps);
-        d->yr[d->n % DSP_HIST] = acc;
+        /* matched filter input (the filter itself runs on demand in mf_at) */
+        d->xh[d->xw] = v;
+        d->xh[d->xw + DSP_XH] = v;
+        d->xw = (uint16_t)(d->xw + 1u == DSP_XH ? 0u : d->xw + 1u);
         d->n++;
+        /* keep the sample index small: t_next is a float in MF samples, and near 2^22 samples (3 min at 24 kHz) its
+         * resolution is 0.5 sample, so the loop's small corrections vanished and sync was lost after a few minutes of
+         * continuous reception. Shift n and t_next back (exact for integers this small; the ring has its own index). */
+        if(d->n >= 2u * DSP_REBASE) {
+            uint32_t k = d->n - DSP_REBASE;
+            d->n -= k;
+            d->t_next -= (float)k;
+            for(int c = 0; c < 4; c++) { d->mf_i[c] = -1; }
+        }
         /* strobes due up to the newest sample (index n-1); keep half a symbol + 1 of history */
         while(d->t_next <= (float)(d->n - 1)) {
             if(d->t_next < (float)d->n - (float)DSP_HIST + 1 || d->t_next - d->sps * 0.5f < 0) {

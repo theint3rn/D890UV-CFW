@@ -44,7 +44,7 @@ static void ptab_build(ptab_t *pt, int kind)
 {
     for(int i = 0; i < PT_N; i++) {
         double t = (double)(i - PT_SPAN * PT_RES) / PT_RES;
-        pt->p[i] = kind == 0 ? rrc(t, 0.2) : kind == 1 ? c4fm(t) : gmsk(t);
+        pt->p[i] = kind == 0 ? rrc(t, 0.2) : kind == 1 ? c4fm(t) : kind == 3 ? rrc(t, 0.5) : gmsk(t);
     }
     /* normalise: a run of equal symbols gives exactly the symbol level at the symbol instants */
     double s = 0;
@@ -115,7 +115,7 @@ static size_t tx(dsp_mode_t mode, const uint8_t *syms, size_t n, const chan_t *c
         for(size_t i = 0; i < ns; i++) { x[i] /= sqrt(pw); }
         return ns;
     }
-    int kind = mi->filter == DSP_F_RRC ? 0 : mi->filter == DSP_F_ID ? 1 : 2;
+    int kind = mi->filter == DSP_F_RRC ? 0 : mi->filter == DSP_F_ID ? 1 : mi->filter == DSP_F_RRC50 ? 3 : 2;   /* 3: M17 RRC 0.5 */
     if(pt.kind != kind || pt.p[PT_SPAN * PT_RES] == 0) { ptab_build(&pt, kind); }
     double unit = mi->outer_hz / (mi->levels == 4 ? 3.0 : 1.0) * (1.0 + ch->dev_err);
     double ph = 0;

@@ -51,6 +51,28 @@ SECTIONS
     _edata = .;
   } > RAM AT > FLASH
 
+  /* Per-mode RAM arena (shared hal/mode_arena.h): P = protocol state, one proto at a time; V = MCU vocoder state,
+   * one codec at a time. Placed before .bss so these input sections are not taken by it; not zeroed at reset
+   * (hal/mode_arena.c zeroes a slot when it is handed over). tools/arena_check.py checks nothing per-mode is left out. */
+  .arena_p_start (NOLOAD) : { . = ALIGN(16); _sarena_p = .; } > RAM
+  OVERLAY : NOCROSSREFS
+  {
+    .ap_dmr   { *proto_dmr.o(.bss .bss.*) }
+    .ap_p25   { *proto_p25.o(.bss .bss.*) }
+    .ap_nxdn  { *proto_nxdn.o(.bss .bss.*) }
+    .ap_dstar { *proto_dstar.o(.bss .bss.*) }
+    .ap_ysf   { *proto_ysf.o(.bss .bss.*) }
+    .ap_m17   { *proto_m17.o(.bss .bss.*) }
+  } > RAM
+  .arena_p_end (NOLOAD) : { . = ALIGN(16); _earena_p = .; _sarena_v = .; } > RAM
+  OVERLAY : NOCROSSREFS
+  {
+    .av_sine  { *voc_sine.o(.bss .bss.*) }
+    .av_imbe  { *voc_imbe.o(.bss .bss.*) *imbe_enc.o(.bss .bss.*) *imbe_dec.o(.bss .bss.*) }
+    .av_c2    { *(.bss.arena_c2) }
+  } > RAM
+  .arena_v_end (NOLOAD) : { . = ALIGN(4); _earena_v = .; } > RAM
+
   .bss (NOLOAD) :
   {
     . = ALIGN(4);

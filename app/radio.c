@@ -1,6 +1,7 @@
 #include <string.h>
 #include "radio.h"
 #include "cfwcp.h"
+#include "perf.h"
 #include "stockcp.h"
 #include "hal.h"
 #include "modem_core.h"
@@ -148,6 +149,13 @@ void radio_save(void)
 const channel_t *radio_current(void) { return g_radio.vfo ? &g_radio.vfo_ch : &g_radio.mem; }
 channel_t *radio_edit(void) { return g_radio.vfo ? &g_radio.vfo_ch : &g_radio.mem; }
 
+/* vocoder a mode transmits with (NXDN96 / YSF VW pick theirs in the glue) */
+cfw_vocoder_t radio_tx_vocoder(cfw_mode_t m)
+{
+    if(m == CFW_MODE_M17) { return radio_current()->vocoder == CH_VOC_C2_1600 ? CFW_VOC_CODEC2_1600 : CFW_VOC_CODEC2_3200; }
+    return m == CFW_MODE_P25P1 ? CFW_VOC_IMBE_88 : m == CFW_MODE_DSTAR ? CFW_VOC_AMBE_DSTAR : CFW_VOC_AMBE2_49;
+}
+
 void radio_chan_cfg(cfw_chan_cfg_t *cfg)
 {
     const channel_t *c = radio_current();
@@ -180,8 +188,68 @@ void radio_chan_cfg(cfw_chan_cfg_t *cfg)
     memcpy(cfg->ur, c->ur, sizeof cfg->ur);
     memcpy(cfg->rpt1, c->rpt1, sizeof cfg->rpt1);
     memcpy(cfg->rpt2, c->rpt2, sizeof cfg->rpt2);
+    if(c->mode == CFW_MODE_M17) {                    /* channels.h: M17 dst in ur..rpt1[0], CAN in ran */
+        cfg->m17_can = ch_m17_can(c);
+        size_t n = strnlen(ch_m17_dst(c), 9);
+        memcpy(cfg->m17_dst, ch_m17_dst(c), n);
+        cfg->m17_dst[n] = 0;
+        cfg->m17_1600 = c->vocoder == CH_VOC_C2_1600;
+        const cp_m17_t *m = cfwcp_m17();               /* codeplug section 18 (NULL = defaults) */
+        if(m) {
+            n = strnlen(m->src, sizeof m->src);
+            while(n && m->src[n - 1] == ' ') { n--; }
+            memcpy(cfg->m17_src, m->src, n);
+            cfg->m17_src[n] = 0;
+            cfg->m17_meta = m->meta <= 2 ? m->meta : 0;
+            cfg->m17_flags = m->flags;
+            cfg->m17_station = m->station;
+            cfg->m17_text = m->text[0] ? m->text : NULL;
+        }
+    }
     cfg->trunk = c->trunk;
     cfg->chan_step_hz = 12500;
+    if(c->mode == CFW_MODE_NXDN && c->nxdn_sys) {   /* NXDN Type-C / Type-D: trunk system plan + channel list */
+        cfg->trunk = true;
+        cfg->nxdn_sys = c->nxdn_sys <= 2 ? c->nxdn_sys : 1;
+        cfg->nxdn_home = c->nxdn_home;
+        cfg->nxdn_site = c->nxdn_site;
+        cfg->chan_step_hz = 0;                       /* proto default: 6.25 kHz NXDN48, 12.5 kHz NXDN96 */
+        const uint32_t *cc; int ncc;
+        const cp_trunksys_t *t = c->trunksys ? cfwcp_trunksys(c->trunksys - 1, &cc, &ncc) : NULL;
+        if(t && t->type == 2u + cfg->nxdn_sys) {
+            const cp_bandplan_t *bp[1];
+            if(cfwcp_bandplans(c->trunksys - 1, bp, 1) == 1 && bp[0]->spacing_hz) {   /* band plan: channel n = base + n x spacing */
+                cfg->chan_base_hz = bp[0]->base_hz + bp[0]->spacing_hz;
+                cfg->chan_step_hz = bp[0]->spacing_hz;
+            } else {
+                if(t->chan_step_hz) { cfg->chan_step_hz = t->chan_step_hz; }
+                cfg->chan_base_hz = t->base_hz;
+            }
+            cfg->sys_hz = cc;
+            cfg->n_sys_hz = (uint8_t)(ncc > 30 ? 30 : ncc);
+            cfg->nxdn_reg = t->reserved2 & 1u;       /* flags2 b0 registration (transmits; PTT rules still apply) */
+        }
+    }
+}
+
+static void tx_note(const char *l1, const char *l2);
+
+/* NXDN trunking: the proto keys up on its own (request, then the granted call) only while PTT is held (app/protos) */
+bool cfw_ptt_held(void) { return key_ptt_down(); }
+
+/* hal/modem.c: a key-up the proto asked for (pf->request_tx) goes through the same checks as PTT */
+bool modem_tx_permitted(uint32_t tx_hz)
+{
+#ifndef CFW_DIGITAL_TX
+    (void)tx_hz;
+    return false;                                   /* HW build without HW_DTX=1: digital TX compiled out */
+#else
+    if(!g_radio.mode_ok || g_radio.tot_hit || stockfx_locked() || radio_current()->mode == CFW_MODE_FM) { return false; }
+    if(!tx_hz || !freq_in_band(tx_hz)) { return false; }
+    const char *why = safety_tx_block(tx_hz);       /* HW_NOTX, CLK ERR, no RF cal, forced stop */
+    if(why) { tx_note("TX REFUSED", why); return false; }
+    return true;
+#endif
 }
 
 /* power save (spk.c): receiver off / back on at the current frequency */
@@ -196,6 +264,7 @@ void radio_rx_power(bool on)
 
 void radio_apply(void)
 {
+    uint32_t t0 = hal_micros();
     const channel_t *c = radio_current();
     if(g_radio.tx) { radio_ptt(false); }
     rf_set_freq(RF_MAIN, c->rx_hz);
@@ -208,6 +277,7 @@ void radio_apply(void)
     dspb_fm_rx(c->mode == CFW_MODE_FM);
     g_radio.mode_ok = modem_set_mode(c->mode, &cfg);
     stockfx_channel();
+    perf_add(&g_perf.apply_last_us, &g_perf.apply_max_us, &g_perf.apply_n, hal_micros() - t0);
 }
 
 void radio_commit(bool retune)
@@ -378,7 +448,7 @@ void radio_ptt(bool down)
 #ifndef CFW_DIGITAL_TX
     if(down) { return; }                     /* HW build without HW_DTX=1: digital TX compiled out */
 #endif
-    if(down) { voice_tx_prepare(c->mode == CFW_MODE_P25P1 ? CFW_VOC_IMBE_88 : c->mode == CFW_MODE_DSTAR ? CFW_VOC_AMBE_DSTAR : CFW_VOC_AMBE2_49); }
+    if(down) { voice_tx_prepare(radio_tx_vocoder(c->mode)); }
     cfw_tx_req_t req = { .voice = true, .dst_id = c->talkgroup, .slot = c->slot, .color_code = c->color_code,
                          .private_call = c->private_call, .alias = g_radio.alias[0] && stockfx_alias_on(c) ? g_radio.alias : NULL };
     modem_ptt(down, &req);
@@ -404,6 +474,10 @@ void radio_tick(void)
     battdisp_tick();                           /* battery percentage (app/battdisp.c) */
     emerg_tick();                              /* emergency alarm, work alone (app/emerg.c) */
     stockrun_tick();                           /* stock common sections: rings, TOT pre-alert, roaming ... */
+    if(!g_radio.tx && modem_transmitting()) {  /* key-up the proto asked for (NXDN trunking): TX state + TOT */
+        g_radio.tx = true;
+        g_radio.tx_since = hal_millis();
+    }
     if(g_dbg_my_id) { g_radio.my_id = g_dbg_my_id; g_dbg_my_id = 0; radio_commit(false); }
     if(g_dbg_my_call[0]) {
         for(int i = 0; i < 8; i++) { g_radio.my_call[i] = g_dbg_my_call[i]; }

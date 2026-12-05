@@ -16,7 +16,6 @@
 #include "dstar.h"
 
 #include <ctype.h>
-#include <stdio.h>
 #include <string.h>
 
 #include "../common/dv_common.h"
@@ -246,8 +245,14 @@ size_t dstar_dprs_build(char *out, size_t cap, const char *aprs)
     if (cap < n + 12)
         return 0;
     uint16_t crc = dv_crc16_x25((const uint8_t *)aprs, n);
-    int k = snprintf(out, cap, "$$CRC%04X,%s\r", (unsigned)crc, aprs);
-    return (k > 0 && (size_t)k < cap) ? (size_t)k : 0;
+    memcpy(out, "$$CRC", 5);
+    for (int i = 0; i < 4; i++)
+        out[5 + i] = "0123456789ABCDEF"[(crc >> (12 - 4 * i)) & 0xFu];
+    out[9] = ',';
+    memcpy(out + 10, aprs, n);
+    out[10 + n] = '\r';
+    out[11 + n] = '\0';
+    return n + 11;
 }
 
 bool dstar_dprs_check(const char *line, size_t len)

@@ -1,6 +1,7 @@
 #ifndef CFW_CHANNELS_H
 #define CFW_CHANNELS_H
 #include <stdint.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include "modem.h"
 
@@ -14,19 +15,23 @@ typedef struct {
     /* digital */
     uint8_t    color_code;   /* DMR CC */
     uint8_t    slot;         /* DMR / P25P2: 1..2 */
+    uint8_t    nxdn_sys;     /* NXDN: 0 conventional, 1 Type-C trunking (rx = control channel), 2 Type-D (rx = home) */
+    uint8_t    nxdn_home;    /* NXDN Type-D Home Repeater 1..30 */
+    uint8_t    nxdn_site;    /* NXDN Type-D site code, 0 = any */
     uint32_t   talkgroup;    /* DMR / P25 / NXDN */
     uint16_t   nac;          /* P25 */
+    uint16_t   trunksys;     /* codeplug trunk system index + 1 (0 = none): control channels / repeaters, channel plan */
     uint32_t   wacn;         /* P25 Phase 2 scrambling: WACN + system id */
     uint16_t   sysid;
     uint8_t    ran;          /* NXDN */
     uint8_t    dgid;         /* YSF */
     char       ur[9], rpt1[9], rpt2[9];   /* D-STAR */
-    bool       trunk;        /* P25 control channel / DMR Tier III TSCC */
+    bool       trunk;        /* P25 control channel / DMR Tier III TSCC / NXDN Type-C or Type-D (nxdn_sys) */
     bool       talkaround;   /* repeater channel used simplex: TX on the RX frequency, direct-mode framing */
     bool       dmr_tdma;     /* DMR simplex: dual-capacity TDMA direct (TS1/TS2) instead of normal direct (MS syncs) */
     /* CPS channel extensions (cfw codeplug section 11) */
     uint8_t    dgid_tx;      /* YSF TX DG-ID + 1, 0 = same as dgid */
-    uint8_t    vocoder;      /* CPS vocoder choice (0 auto; the others name the mode's own codec) - informational */
+    uint8_t    vocoder;      /* CPS vocoder choice (0 auto; the others name the mode's own codec; M17: CH_VOC_C2_*) */
     uint8_t    key;          /* encryption key index, 0xFF none (P25 RX: all P25 keys are tried by ALGID/KID) */
     uint8_t    ysf_mode;     /* 0 DN (V/D mode 2), 1 VW, 2 DATA - stored, TX always DN */
     bool       nxdn96;       /* NXDN 9600 (EFR voice via voc/imbe); false = NXDN48 (EHR) */
@@ -41,6 +46,19 @@ typedef struct {
     uint16_t   cp_slot;      /* codeplug slot number (bank * 128 + index) */
     uint16_t   cp_contact;   /* codeplug DMR contact index (talkgroup table not decoded yet) */
 } channel_t;
+
+/* M17 channels reuse fields M17 does not have (the layout below is persisted): destination callsign / reflector =
+ * up to 9 chars at ur[0..8], NUL terminated in rpt1[0] (ur and rpt1 are adjacent), "" = BROADCAST; CAN = ran
+ * (0..15, 16 = receive any). */
+/* channel vocoder byte (cfw_cps VOCODERS index) values that change TX: M17 Codec 2 rate (0 auto = 3200) */
+#define CH_VOC_C2_3200 9u
+#define CH_VOC_C2_1600 10u
+static inline const char *ch_m17_dst(const channel_t *c) { return c->ur; }   /* NUL-terminated within ur..rpt1[0] */
+static inline uint8_t ch_m17_can(const channel_t *c) { return c->ran > 16 ? 16 : c->ran; }
+
+/* persisted in the settings record (radio.c persist_t: VFO + overrides): keep the layout, new fields go into padding */
+_Static_assert(sizeof(channel_t) == 104, "channel_t layout is saved in the settings record");
+_Static_assert(offsetof(channel_t, rpt1) == offsetof(channel_t, ur) + 9, "M17 destination spans ur + rpt1[0]");
 
 enum { CH_SRC_BUILTIN = 0, CH_SRC_CODEPLUG = 1 };
 

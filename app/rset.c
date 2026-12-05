@@ -6,6 +6,7 @@
 #include "stockopt.h"
 #include "stockdlg.h"
 #include "stockfx.h"
+#include "theme.h"
 
 /* board key names for the six key slots (D168UV: PF1/PF2 post KEY_P1/KEY_P2, no PF3) */
 #ifndef CFW_KEY_SLOT_NAMES
@@ -51,6 +52,7 @@ static uint8_t s_key[RK_COUNT];
 static cp_edit_t s_ed[MAX_EDITS];
 static int s_ned;
 static bool s_dirty, s_journal, s_rs_enc, s_rs_msms, s_rs_batt;
+static uint8_t s_rs_theme = TH_SEL_DEFAULT;
 
 static uint32_t dec(const char *t)
 {
@@ -87,6 +89,8 @@ static void apply_edits(void)
             s_rs_msms = v == 1;
         } else if(e->table == CP_JT_SETTINGS && e->col == CP_SET_BATT_PCT) {
             s_rs_batt = v == 1;
+        } else if(e->table == CP_JT_SETTINGS && e->col == CP_SET_THEME && v < TH_SEL_N) {
+            s_rs_theme = (uint8_t)v;
         }
     }
 }
@@ -107,6 +111,8 @@ void rset_init(void)
     s_rs_enc = st && (st->flags & 16u);
     s_rs_msms = st && (st->flags & 32u);
     s_rs_batt = st && (st->flags & 64u);
+    int ts = theme_codeplug_select();
+    s_rs_theme = ts < 0 ? TH_SEL_DEFAULT : (uint8_t)ts;
     s_ned = 0;
     if(s_journal) {
         s_ned = cfwcp_journal_read(s_ed, MAX_EDITS);
@@ -116,6 +122,7 @@ void rset_init(void)
     stockopt_init();                         /* stock common sections (app/stockopt.c) */
     stockfx_lock_recheck();
     stockdlg_init();                         /* stock .rdt-only dialogs (app/stockdlg.c) */
+    theme_refresh();                         /* colour theme (app/theme.c): boot and every CPS write */
 }
 
 /* settings blob edits (no journal): applied on top of the codeplug / defaults */
@@ -126,6 +133,7 @@ void rset_set_edits(const cp_edit_t *list, int n)
     for(int i = 0; i < n && i < MAX_EDITS; i++) { s_ed[s_ned] = list[i]; s_ed[s_ned].text[7] = 0; s_ned++; }
     apply_edits();
     s_dirty = false;
+    theme_refresh();
 }
 
 int rset_edits(const cp_edit_t **list) { *list = s_ed; return s_ned; }
@@ -216,6 +224,16 @@ void rset_set_batt_percent(bool on)
     if(on == s_rs_batt) { return; }
     s_rs_batt = on;
     upsert(CP_JT_SETTINGS, CP_SET_BATT_PCT, 0, on ? 1u : 0u);
+}
+
+/* colour theme: codeplug theme record select byte (section 17), radio edit in the journal 0xE0 col 11 */
+int rset_theme(void) { return s_rs_theme; }
+void rset_set_theme(int sel)
+{
+    if(sel < 0 || sel >= TH_SEL_N || sel == s_rs_theme) { return; }
+    s_rs_theme = (uint8_t)sel;
+    upsert(CP_JT_SETTINGS, CP_SET_THEME, 0, (uint32_t)sel);
+    theme_refresh();
 }
 
 /* Volume limit -> gain for the audio the MCU makes (decoded voice PCM, beeps), Q8: Indoor 1/16, level n = n/8 */

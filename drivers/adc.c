@@ -85,7 +85,7 @@ void battery_init(void)
     /* TIM15: 48 kHz update -> TRGO */
     TIM15_CR1 = 0;
     TIM15_PSC = 0;
-    TIM15_ARR = 120000000u / ADC_FS - 1u;
+    TIM15_ARR = CFW_HCLK / ADC_FS - 1u;
     TIM15_CR2 = 2u << 4;                           /* MMS = update */
     TIM15_EGR = 1u;
     TIM15_CR1 = 1u;                                /* CEN */

@@ -27,7 +27,9 @@ SAMPLES=1 tools/emu_modes.sh   # emulator: every mode decoded by the MCU-DSP dem
 tools/emu_modes.sh        # emulator: play every stream on its built-in channel, montage per mode
 tools/host_decode.sh p25 build_streams/p25_trunk.sym 1   # host: run one proto glue on a stream (fast check)
 tools/efr_loop.sh         # host: NXDN96 EFR + NXDN48/96 encrypted voice through proto_nxdn TX->RX (bit exact)
-make test-libs            # host: dmr_nxdn, p25, dstar_ysf, imbe tests + efr_loop + cfwcp / stockcp host tests (also in D168UV/cfw)
+make test-libs            # host: dmr_nxdn, p25, dstar_ysf, imbe tests + efr_loop + cfwcp / stockcp host tests
+                          #       + nxdn_trunk_test (NXDN Type-C / Type-D glue vs a simulated controller) (also in D168UV/cfw)
+python3 tools/nxdn_trunk_emu.py --radio d890|d168   # emulator (EMU=1): NXDN Type-C / Type-D streams, 4800 + 9600
 tools/stock_sections_test.py  # emulator: stock key tables (BP / ARC4 / AES / NX), Radio ID List, caller names, two radios
 python3 tools/emutest.py NAME key:13 pf3 knob:2 shot …   # scripted emulator run + montage
 make emu                  # build + 10 s in Renode
@@ -596,9 +598,10 @@ digits type a number (the first digit replaces), `*` = delete digit, callsign fi
 | DMR | colour code, time slot, talkgroup, Tier III on/off, my DMR ID |
 | P25 | NAC (hex), talkgroup, trunk control channel on/off, my unit ID |
 | P25P2 | NAC, WACN, system ID (scrambling seed), slot, talkgroup, my unit ID |
-| NXDN | RAN (0 = any), group, my unit ID |
+| NXDN | RAN (0 = any), group, my unit ID, Trunking (Conv / Type-C / Type-D), Home rpt (Type-D) |
 | D-STAR | UR, RPT1, RPT2, MY |
 | YSF | DG-ID (0 = all), MY |
+| M17 | DST (9 chars, empty = ALL), CAN (0-15, 16 = any), MY |
 
 Edits apply at once, are kept per channel (24 most recent overrides) and saved with the rest of the state by
 Menu > Save now and at power off. They are not written into the NAND codeplug (NAND stays read-only).
@@ -642,6 +645,7 @@ to three status lines:
 | P25P2 (6000) | `p25_p2_rx` | `TG4660 < 703710 S1` | slot; WACN / system ID / NAC seed the descrambler |
 | DSTAR (4800 bit/s) | `dstar_rx` | `N0CALL/D890 > CQCQCQ`, slow-data text or RPT1/RPT2 | — |
 | YSF (4800) | `ysf_rx` | `XX0ABC > ALL`, DG-ID, `muted` if filtered | DG-ID (0 = all) |
+| M17 (4800, RRC 0.5) | `m17_rx` (proto/m17) | `N0CALL > ALL`, CAN, META text, `muted` / `ENC muted`; SMS packets to the inbox | CAN (16 = any) |
 
 Voice frames go to `pf->voice_rx` (counted; no vocoder/audio yet). TX: see "Digital transmit" (PB9 PWM, `docs/AUDIO_PATHS.md`).
 
@@ -653,6 +657,21 @@ Voice frames go to `pf->voice_rx` (counted; no vocoder/audio yet). TX: see "Digi
   f(lpcn) = channel RX + (lpcn − 1) × 12.5 kHz (`cfw_chan_cfg_t.chan_step_hz`). `dmr_t3` hunts, camps on C_ALOHA
   (`T3 TSCC sys 4A58`) and follows TV/PV grants for the channel's talkgroup (`GRANT TG91 ch5`, receiver moves to
   439.5500); grants for other talkgroups show as `(skip)`. No registration or random access (no TX).
+* NXDN Type-C / Type-D (2026-12-04, NXDN48 and NXDN96): channel field *Trunking* (Conv / Type-C / Type-D) or a codeplug
+  trunk system of type NXDN_C / NXDN_D. Type-C: the channel frequency is control channel 1 (more from the trunk system's
+  list); camp on SITE_INFO (`CC sys 77 site 1`), follow VCALL_ASSGN for the channel group / own unit to channel n =
+  base + (n − 1) × step (step 6.25 kHz NXDN48 / 12.5 kHz NXDN96 unless the trunk system or its band plan says
+  otherwise; TX = RX + the channel's TX offset): `GRANT TG1 ch5`, `@461.0250`, then `back on CC` on DISC / hang / loss.
+  Type-D: the channel frequency is the Home Repeater (repeaters 1..n from the trunk system list, else the plan around the
+  home); idle `home rpt 3 idle`, follow Go to Repeater for the group / own unit (`GO rpt 2 TG3-1`, IDs prefix-id),
+  `back on home rpt` on EOT. **PTT on a trunked NXDN channel** (digital TX builds only): Type-C sends VCALL_REQ in an
+  inbound Long/Short CAC and transmits the call on the assigned traffic channel; Type-D sends CALL_REQ on the idle Home
+  Repeater (else the last free repeater) and the call after CALL_RESP. These key-ups are asked for by the proto
+  (`pf->request_tx`) and pass the same checks as PTT (`modem_tx_permitted()` in app/radio.c: digital TX built in, band,
+  `safety_tx_block`, TOT, password lock) and happen only while PTT is still held (`cfw_ptt_held()`); releasing PTT ends
+  the call (TX_REL; Type-D with EOT). Registration (REG_REQ + GRP_REG_REQ) transmits without PTT, so only when the trunk
+  system's *Register* flag is set. Unverified against real NXDN trunking equipment (spec reading only). Tests:
+  `tools/nxdn_trunk_test.sh` (host, simulated controller, 122 checks), `tools/nxdn_trunk_emu.py` (emulator streams).
 
 **Test streams.** `tools/make_streams.sh` builds `tools/gen_streams.c` on the host against the proto TX code and writes
 `build_streams/*.sym` (dmr_call, dmr_t3, p25_call, p25_trunk, p25p2_call, nxdn_call, dstar_call, ysf_call; one symbol
@@ -663,6 +682,78 @@ the granted call right after the grant. `tools/emu_modes.sh` runs all eight; `to
 glue on the host in a second.
 
 **Analog FM:** RX and TX program the RF chip: frequency, filter set, reg 0x30 mode, CTCSS. The Renode RF model is a register file plus a received signal (`rf0 Signal <Hz> <dBm>`: RSSI, noise, carrier), so RX indication can be checked; audio is not modelled. On hardware, the TX enable value in reg 0x30 is unconfirmed (see below); **test only into a dummy load.**
+
+## M17 (2026-12-04)
+
+M17 voice + SMS, spec rev 2.1.1. Library `proto/m17` (own code, coverage table in its README), glue
+`app/protos/proto_m17.c`, Codec 2 3200 on the MCU in `voc/codec2` (upstream LGPL-2.1 subset, see its README).
+
+| Part | What |
+|---|---|
+| Air | `CFW_MOD_4FSK_RRC50`: 4FSK 4800 sym/s, ±2400 Hz, RRC α 0.5; MCU-DSP `DSP_MODE_M17` (`DSP_F_RRC50` in `dsp_demod.c` / `dsp_mod.c`, polarity fixed: the stream sync is the inverse of the LSF sync) |
+| RX | LSF / late entry from LICH, Codec 2 3200 voice (two 64-bit frames per 40 ms) and 1600 (voice half; status line `C2 1600`), META text (unless hidden) or GNSS position (`pos 32.7157 -117.1611`) on the status line, SMS (packet type 0x05) into the SMS inbox as `SRC: text`, CAN filter (16 = any, or codeplug "receive any CAN"), encrypted streams shown and muted |
+| TX | voice stream from the mic / test tone: Codec 2 3200 (type voice) or 1600 (voice+data, data half zero) per channel, ET 0; source = codeplug M17 source callsign else MY; META off / text (rotated per superframe) / GNSS from the GPS (refreshed each second, new value from the next superframe: `m17_tx_set_meta`). The proto also sends an SMS packet for a data request |
+| Codeplug | channel vocoder byte (CHEXT 9 = Codec 2 3200, 10 = 1600) and section 18 M17 settings (`cfwcp_m17()`, `cp_m17_t`: source, META mode + text, GNSS station type, RX flags), filled into `cfw_chan_cfg_t` by `radio_chan_cfg()`; absent = defaults (`cfw_cps/docs/CODEPLUG.md` "M17 settings") |
+| Channel | `CFW_MODE_M17` (7). Destination (9 chars, empty = ALL / BROADCAST) and CAN (16 = any) reuse the channel's D-STAR UR and NXDN RAN fields (`app/channels.h`, layout unchanged); edit screen: DST, CAN, MY. Built-in "M17 SMPLX" 433.4750 at built-in offset 19 |
+| Vocoder | `CFW_VOC_CODEC2_3200` / `_1600` in `hal/voice.c` (backend `codec2`); pool = the V slot of the per-mode RAM arena (`hal/mode_arena.c voice_c2_pool()`, 32 KB D890 / 30 KB D168; `docs/MODE_ARENA.md`) |
+| CPS | mode M17 with `m17_can`, `m17_dst`, vocoder auto / Codec 2 3200 / 1600 (CSV `m17_voice`); M17 settings page (source, META, text, station, RX options); Python + web byte-identical (vectors `m17`, `m17_d168`) |
+| Encryption | never transmitted; M17 scrambler / AES not implemented (RX shows `ENC muted`) |
+
+Emulator (D890, 2026-12-04, `build_m17` ELF): `txrx_loop --mode m17` PASS (699.6 Hz), `--simplex` A→B XX0AAA and
+B→A XX0BBB PASS (699.6 Hz, 8 dB), `--mic --speaker` PASS (699.6 Hz, 32 dB); stream playback (`emu_modes.sh` m17 row):
+`N0CALL > ALL` + META text + 1 kHz audio, SMS `XX0ABC > N0CALL`, CAN 5 call muted. M17 loop audio check = tone
+frequency only (700 Hz ±10 Hz): Codec 2 does not reproduce a pure sine with a good SINAD (`emu/txrx_loop.py` MODE_AUDIO).
+D168: enabled with the per-mode RAM arena (Codec 2 pool in the V slot): `txrx_loop.py --mode m17` (D168UV/emu) A→B / B→A PASS (699.6 Hz), `--mic --speaker` 2/2 PASS.
+
+M17 codeplug options (2026-12-05), `tools/m17_opts_test.py --radio d890|d168` (two radios, codeplugs from cfw_cps), PASS on
+both radios: A (Codec 2 1600, CAN 5, source `XX0M17/P`, META text) -> B with "receive any CAN": `XX0M17/P > ALL`, `C2 1600`,
+the META text, 699.6 Hz; B2 (any CAN off, CAN 0): `muted`, no audio; B3 (hide META text): text not shown, audio ok;
+B4 (A2 = META GNSS from the emulator GPS, Codec 2 3200): `pos 32.7157 -117.1611`. CPS link round trip with the M17
+codeplug (`cfw_cps/tools/emu_roundtrip.py`, vectors `m17` / `m17_d168`): 17/17 PASS on both radios. D168 RAM 155 540 of
+224 KB (72 KB free), arena P slot 9 824 B.
+
+Tests: `make -C proto/m17 test test-dsp`, `make -C voc/codec2 test` (both in `make test-libs`),
+`tools/host_decode.sh m17 build_streams/m17_call.sym 0 <CAN>`, `tools/emu_modes.sh` (m17 row),
+`python3 ../emu/txrx_loop.py --mode m17`. CPU: Codec 2 3200 encode 18.8–28.2 %, decode 15.7–23.5 % of a 120 MHz
+Cortex-M33 (M4F the same), see `voc/codec2/README.md`. Flash +~20 KB (Codec 2) +~6 KB (M17).
+Licenses: firmware binaries that contain Codec 2 must ship its LGPL-2.1 notice (`voc/codec2/COPYING`) and the kiss_fft
+BSD-3-Clause notice (header of `voc/codec2/upstream/kiss_fft.c`), and offer the Codec 2 source (this tree).
+
+## Colour themes (2026-12-04)
+
+Every UI colour is a theme role: `gfx/gfx.h` `TH_*` (25 roles), table `g_theme[]` filled by `app/theme.c`. The UI keeps
+drawing with the `C_*` names, which now read the table (`C_BLACK` = background, `C_WHITE` = text, `C_GREY` = dim, `C_CYAN`
+= accent, `C_YELLOW` = value, `C_BLUE` = header, `C_DGREY` = lines, `C_GREEN` / `C_RED` / `C_ORANGE` = RX / TX / warning),
+plus role names for the places that need their own colour: `C_TITLE`, `C_HDR_TXT` (header), `C_BAR` / `C_BAR_TXT` (soft
+keys), `C_HL` / `C_HL_TXT` (list highlight), `C_MODE_OK` / `_PART` / `_NO`, `C_BADGE_OFF`, `C_BADGE_TXT`, `C_TX_TXT`
+(badges), `C_ICON` / `C_ICON_OFF` (battery), `C_POPUP`. Fixed colours (the stock channel colour lists) use `K_*`; a stock
+"White" follows the theme's text colour. New UI code: use the role names, never `K_*` or `RGB()`.
+
+| Part | What |
+|---|---|
+| Default | the table = the cfw colours before themes (`app/theme_presets.h` TH_PRESET_DEFAULT): default screens byte-identical |
+| Presets | Default, Dark, Light, High contrast built in (`theme_presets.h`, generated from `cfw_cps/cps/theme.py` by `cfw_cps/tools/gen_theme_presets.py`; `make test` in cfw_cps checks it is current) |
+| Custom | codeplug section 17 (64 B record, version, CRC-32; `cfw_cps/docs/CODEPLUG.md` "Theme"). Bad version / count / CRC -> default |
+| Choice | record byte `select` (what the CPS asked for), radio edit Settings > Theme (journal 0xE0 col 11) wins; `rset_theme()` |
+| Applied | `theme_refresh()` at the end of `rset_init()`: boot, every CPS write (no reboot), menu choice |
+| D168UV | `CFW_GFX_PAL8`: `gfx_palette_reset()` empties the 8-bit palette at the next `gfx_clear()` (every screen starts with one) and forces a full redraw; until then old indexes keep their colours. RAM: D168UV +68 B, D890UV +84 B; flash ~+1 KB |
+
+Generator, contrast rules (WCAG 4.5:1, hue-locked RX / TX / warning), web CPS page and CLI: `cfw_cps/README.md` "Colour themes".
+Test: `tools/theme_test.py --radio d890|d168 --base-elf <build from before themes>`: default screens byte-identical to the
+old build, three sample themes from the codeplug (header / background / highlight pixels = the generated colours; shots
+`screens/theme_<sample>_<radio>.png`), a bad-CRC record -> default colours, theme written over the CPS link -> colours change
+at once, Settings > Theme > Dark -> the built-in preset.
+Results 2026-12-04 (emulator, both radios): default 2/2 (9 screenshots byte-identical to the pre-theme build), boot 7/7,
+CPS link 7/7; `cfw_cps` pytest 118, node 139, `web/test/theme_page_test.mjs` 18/18; all 20 builds 0 warnings.
+Not on hardware. The web preview is drawn by JS from the firmware layout, the emulator screenshots are the reference.
+
+## Per-mode RAM arena, "load on select" (2026-12-04)
+
+Protocol glue state (`app/protos/proto_*.o` .bss) and the MCU vocoder state (sine, IMBE, Codec 2 pool) live in two
+linker `OVERLAY` slots and are handed over when the mode changes: a new protocol gets a zeroed slot and a fresh
+`init()`, an FM channel hands both back. Both radios (`-DCFW_MODE_ARENA`). D890UV plain build 351600 -> 295332 B
+static RAM; D168UV gets M17 + Codec 2 for +2480 B. The build fails if a per-mode buffer is outside the arena
+(`tools/arena_check.py`); stress test `tools/arena_stress_test.py`. Details and results: `docs/MODE_ARENA.md`.
 
 ## Modem interface for `proto/*`
 
@@ -752,7 +843,7 @@ always refused. Since 2026-11-21 the codeplug also carries the stock-CPS data (s
 | DMR TDMA direct (CHEXT flags b2) | used: simplex framing TS1/TS2 direct instead of MS |
 | P25 NAC (F7E = accept any), TG, WACN / system ID, slot, trunk system, band plans | used |
 | P25 keys (section 12, kinds 4 DES / 5 AES-256 / 6 ADP) | used for RX decryption (keyring by ALGID + KID; status `ENC key ok` / `ENC no key`). No TX encryption |
-| NXDN RAN (0 = any), group, Type-C/D system | used |
+| NXDN RAN (0 = any), group, Type-C/D system (trunk system: control channels / repeaters, Type-D Home Repeater + site code in the RFSS / site fields, channel plan, registration flag) | used |
 | D-STAR UR / RPT1 / RPT2 | used (direct vs repeater header) |
 | YSF DG-ID (0 = all), TX DG-ID (CHEXT) | used |
 | Talkaround (CHEXT b0) | used (`TALKAROUND`, direct framing) |
@@ -783,7 +874,7 @@ read back byte for byte, power cycle, read again): PASS
 * **Settings on hardware:** `make HW=1` keeps everything in RAM; the default build writes the settings page (fine in
   the emulator; on a radio only after the owner OKs flash writes).
 * **Not implemented:** USB CDC programming link (the CPS link uses USART1), GPS (USART2), Bluetooth (UART4), RTC clock display,
-  NXDN Type-C trunking in the UI (the library has it).
+  NXDN trunking: Type-D Multi Trunked System roaming / registration, data / status calls on trunked systems.
 
 ## Emulator requests
 
@@ -964,5 +1055,5 @@ files made from your own radio package (see the emulator README). Flashing a rea
 ## License
 
 Copyright (C) 2026 theint3rn. Released under the GNU General Public License v3.0, see `LICENSE`.
-Files that carry their own notice keep it (in the CFW repositories, the IMBE vocoder tables/decoder derived from mbelib are under the ISC
-license, notice in those files).
+Files that carry their own notice keep it. In the CFW repositories: the IMBE vocoder tables/decoder derived from mbelib are under
+the ISC license (notice in those files), and the Codec 2 code in `voc/codec2` is under the GNU LGPL 2.1 (`voc/codec2/COPYING`).

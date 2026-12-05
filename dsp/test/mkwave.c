@@ -24,6 +24,7 @@ int main(int argc, char **argv)
         { DSP_MODE_NXDN48, "nxdn_call.sym",  "nxdn_call" },
         { DSP_MODE_DSTAR,  "dstar_call.sym", "dstar_call" },
         { DSP_MODE_YSF,    "ysf_call.sym",   "ysf_call" },
+        { DSP_MODE_M17,    "m17_call.sym",   "m17_call" },
     };
     for(size_t i = 0; i < sizeof k / sizeof k[0]; i++) {
         char p[512];

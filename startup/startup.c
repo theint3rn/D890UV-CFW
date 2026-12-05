@@ -5,7 +5,18 @@
 #include "stm32u5.h"
 #include "safety.h"
 
-extern uint32_t _estack, _sidata, _sdata, _edata, _sbss, _ebss;
+extern uint32_t _estack, _sidata, _sdata, _edata, _sbss, _ebss, _enoinit;
+
+/* Stack high-water mark (as D168UV): Reset_Handler paints the free RAM between the last static (_enoinit) and the
+ * stack with STACK_PAINT; stack_free_bytes() counts the words from the bottom that are still painted (= never used
+ * since reset). main.c keeps the minimum in g_stack_free_min (emulator / debugger read it by symbol). */
+#define STACK_PAINT 0xC5ACCE55u
+uint32_t stack_free_bytes(void)
+{
+    const uint32_t *p = &_enoinit;
+    while(p < &_estack && *p == STACK_PAINT) { p++; }
+    return (uint32_t)((uintptr_t)p - (uintptr_t)&_enoinit);
+}
 int main(void);
 
 void Reset_Handler(void);
@@ -87,6 +98,9 @@ __attribute__((used, noreturn)) void reset_c(void)
     uint32_t *src = &_sidata, *dst = &_sdata;
     while(dst < &_edata) { *dst++ = *src++; }
     for(dst = &_sbss; dst < &_ebss; ) { *dst++ = 0; }
+    uint32_t sp;
+    __asm volatile("mov %0, sp" : "=r"(sp));
+    for(dst = &_enoinit; dst < (uint32_t *)(sp - 64u); ) { *dst++ = STACK_PAINT; }
     __asm volatile("cpsie i");
     main();
     for(;;) { wfi(); }

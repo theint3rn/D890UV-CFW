@@ -33,12 +33,9 @@ void dv_pack_msb(const uint8_t *bits, size_t nbits, uint8_t *bytes)
 
 unsigned dv_popcount32(uint32_t v)
 {
-    unsigned n = 0;
-    while (v) {
-        v &= v - 1u;
-        n++;
-    }
-    return n;
+    v = v - ((v >> 1) & 0x55555555u);              /* SWAR bit count: constant time (was a loop per set bit) */
+    v = (v & 0x33333333u) + ((v >> 2) & 0x33333333u);
+    return (unsigned)((((v + (v >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24);
 }
 
 unsigned dv_popcount64(uint64_t v)

@@ -17,7 +17,7 @@
 #include "tonemeter.h"
 
 extern const cfw_proto_t *const cfw_proto_reg_k_dmr, *const cfw_proto_reg_k_nxdn, *const cfw_proto_reg_k_p25p1,
-    *const cfw_proto_reg_k_p25p2, *const cfw_proto_reg_k_dstar, *const cfw_proto_reg_k_ysf;
+    *const cfw_proto_reg_k_p25p2, *const cfw_proto_reg_k_dstar, *const cfw_proto_reg_k_ysf, *const cfw_proto_reg_k_m17;
 
 static uint32_t g_ms, g_tx_frames, g_rx_frames, g_bad;
 uint32_t hal_millis(void) { return g_ms; }
@@ -42,6 +42,7 @@ static const tc_t k_tc[] = {
     { "NXDN48", DSP_MODE_NXDN48, &cfw_proto_reg_k_nxdn },
     { "DSTAR",  DSP_MODE_DSTAR,  &cfw_proto_reg_k_dstar },
     { "YSF",    DSP_MODE_YSF,    &cfw_proto_reg_k_ysf },
+    { "M17",    DSP_MODE_M17,    &cfw_proto_reg_k_m17 },
 };
 
 static const cfw_proto_t *g_p;
@@ -283,9 +284,9 @@ int main(void)
            "| Mode | frequency pulse | peak dev Hz | 99%% power BW kHz | BER 30 dB plain | BER 20 dB hard | BER 14 dB hard |\n"
            "|---|---|---|---|---|---|---|\n");
     static const dsp_mode_t mm[] = { DSP_MODE_DMR, DSP_MODE_P25P1, DSP_MODE_YSF, DSP_MODE_NXDN48, DSP_MODE_NXDN96,
-                                     DSP_MODE_DSTAR, DSP_MODE_P25P2 };
+                                     DSP_MODE_DSTAR, DSP_MODE_P25P2, DSP_MODE_M17 };
     static const char *pn[] = { "RRC 0.2", "RC 0.2 x inverse sinc", "RC 0.2 x inverse sinc", "RRC 0.2", "RRC 0.2",
-                                "Gaussian BT 0.5", "1RC, CPM h = 1/4" };
+                                "Gaussian BT 0.5", "1RC, CPM h = 1/4", "RRC 0.5" };
     for(size_t i = 0; i < sizeof mm / sizeof mm[0]; i++) {
         mod_row(mm[i], pn[i], &fails);
     }

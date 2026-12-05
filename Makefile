@@ -70,8 +70,10 @@ SRCS += $(PROTO_SRCS)
 INC  := -Iinclude -Ihal -Igfx -Iapp -Idsp -Ivoc -Ivoc/imbe $(PROTO_INC)
 
 CPU    := -mcpu=cortex-m33 -mthumb -mfpu=fpv5-sp-d16 -mfloat-abi=hard
-CFLAGS := $(CPU) -std=gnu11 -Os -g3 -Wall -Wextra -Wno-override-init -Wno-unused-parameter \
-          -ffunction-sections -fdata-sections -fno-common -ffreestanding $(INC)
+# COLD_OPT: optimisation of everything outside HOT_CFLAGS (docs/OPTIMIZE.md "Size")
+COLD_OPT ?= -Os
+CFLAGS := $(CPU) -std=gnu11 $(COLD_OPT) -g3 -Wall -Wextra -Wno-override-init -Wno-unused-parameter \
+          -ffunction-sections -fdata-sections -fno-common -ffreestanding -DCFW_MODE_ARENA -DCFW_SHARED_CRYPTO_TABLES $(INC)
 LDFLAGS := $(CPU) -T ld/stm32u575_cfw.ld -nostartfiles -Wl,--gc-sections -Wl,-Map=$(TARGET).map \
            -Wl,--print-memory-usage --specs=nano.specs --specs=nosys.specs
 
@@ -131,6 +133,14 @@ $(BUILD)/dsp/%.o: CFLAGS += -fbuiltin -fno-math-errno -fsingle-precision-constan
 $(BUILD)/voc/%.o: CFLAGS += -fbuiltin -fno-math-errno -fsingle-precision-constant
 $(BUILD)/hal/dsp_backend.o: CFLAGS += -fbuiltin -fno-math-errno -fsingle-precision-constant
 $(BUILD)/hal/voice.o: CFLAGS += -fbuiltin -fno-math-errno -fsingle-precision-constant
+# hot code: -O2 for the objects that carry the CPU time (profiler, docs/OPTIMIZE.md); the rest -Os. Objects with a
+# tiny CPU share (Codec 2 quantise / codec2 / sine / lpc ..., voice.c, voc_imbe.c) and the protocol libraries stay -Os:
+# -O2 there cost ~20 KB for < 2 % CPU. The objects do not track CFLAGS: try other values with an own BUILD_SUFFIX.
+HOT_CFLAGS ?= -O2
+HOT_OBJS := dsp/dsp_demod.o dsp/dsp_mod.o gfx/gfx.o hal/dsp_backend.o voc/tonemeter.o voc/voc_sine.o \
+           voc/imbe/imbe_dec.o voc/imbe/imbe_enc.o voc/codec2/upstream/kiss_fft.o voc/codec2/upstream/kiss_fftr.o \
+           voc/codec2/upstream/nlp.o voc/codec2/upstream/lsp.o
+$(addprefix $(BUILD)/,$(HOT_OBJS)): CFLAGS += $(HOT_CFLAGS)
 DEPS := $(OBJS:.o=.d)
 
 all: $(TARGET).elf $(TARGET).bin
@@ -144,6 +154,7 @@ $(TARGET).elf: $(OBJS) ld/stm32u575_cfw.ld
 	$(SIZE) $@
 	@$(CROSS)nm $@ | grep -q " FUN_0811ece0$$" || (echo "missing delay_us alias FUN_0811ece0" && false)
 	@$(CROSS)nm $@ | grep -q " FUN_080e2da4$$" || (echo "missing RF read alias FUN_080e2da4" && false)
+	@python3 tools/arena_check.py $(TARGET).map || (rm -f $@ && false)   # per-mode RAM must sit in the arena (hal/mode_arena.h)
 
 $(TARGET).bin: $(TARGET).elf
 	$(OBJCOPY) -O binary $< $@
@@ -167,11 +178,14 @@ test-libs:
 	$(MAKE) -C $(LIBDIR)/proto/p25 test
 	$(MAKE) -C $(LIBDIR)/proto/dstar_ysf test
 	$(MAKE) -C $(LIBDIR)/voc/imbe test
+	$(MAKE) -C $(LIBDIR)/proto/m17 test test-dsp
+	$(MAKE) -C $(LIBDIR)/voc/codec2 test
 	$(LIBDIR)/tools/efr_loop.sh
 	$(LIBDIR)/tools/bb_allow_test.sh
 	python3 $(LIBDIR)/tools/cfwcp_host_test.py
 	python3 $(LIBDIR)/tools/stockcp_host_test.py
 	python3 $(LIBDIR)/tools/ta_host_test.py
+	$(LIBDIR)/tools/nxdn_trunk_test.sh
 
 -include $(DEPS)
 .PHONY: all clean emu gdb test-libs

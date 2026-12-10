@@ -29,6 +29,10 @@ $(B)/capdecode: dsp_demod.c test/capdecode.c test/host_stubs.c $(C)/voc/*.c $(C)
 	@mkdir -p $(B)
 	$(CC) $(CFLAGS) dsp_demod.c test/capdecode.c test/host_stubs.c $(C)/voc/*.c $(C)/voc/imbe/voc_imbe.c $(C)/voc/imbe/imbe_dec.c $(C)/voc/imbe/imbe_enc.c $(C)/voc/imbe/imbe_tables.c $(C)/hal/voice.c $(LIBS) -lm -o $@
 
+$(B)/phase_sweep: dsp_demod.c dsp_demod.h test/phase_sweep.c
+	@mkdir -p $(B)
+	$(CC) $(CFLAGS) dsp_demod.c test/phase_sweep.c -lm -o $@
+
 test: $(B)/capdecode $(B)/test_dsp $(B)/test_tx $(B)/dmr_call.sym
 	$(B)/test_dsp $(B) | tee ber_table.md
 	$(B)/test_tx | tee tx_table.md

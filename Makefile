@@ -36,6 +36,8 @@ ifeq ($(DEBUG),1)
 BUILD   := $(BUILD)_dbg
 KEEP_SWD := 1
 endif
+# NO_GATE=1: digital RX demod runs without the carrier gate (hal/dsp_backend.c), for A/B tests
+BUILD   := $(BUILD)$(if $(filter 1,$(NO_GATE)),_nogate)
 # BUILD_SUFFIX=_x: own build dir (build_x/...) when several people build at once
 BUILD   := $(BUILD)$(BUILD_SUFFIX)
 TARGET  := $(BUILD)/cfw
@@ -114,9 +116,12 @@ endif
 ifeq ($(HW_NOTX),1)
 CFLAGS += -DCFW_HW_NOTX
 endif
+ifeq ($(NO_GATE),1)
+CFLAGS += -DCFW_NO_CARRIER_GATE
+endif
 # F8: version / build string (boot screen, RTT boot line, CPS link info block)
 CFW_VER  := 0.6
-CFW_KIND := $(if $(filter 1,$(HW)),HW,$(if $(filter 1,$(EMU)),EMU,SIM))$(if $(filter 1,$(HW_DTX)),+DTX)$(if $(filter 1,$(HW_NOTX)),+NOTX)$(if $(filter 1,$(HW_SAVE)),+SAVE)$(if $(filter 1,$(HW_PASSWORD)),+PW)$(if $(filter 1,$(DEBUG)),+DBG)
+CFW_KIND := $(if $(filter 1,$(HW)),HW,$(if $(filter 1,$(EMU)),EMU,SIM))$(if $(filter 1,$(HW_DTX)),+DTX)$(if $(filter 1,$(HW_NOTX)),+NOTX)$(if $(filter 1,$(HW_SAVE)),+SAVE)$(if $(filter 1,$(HW_PASSWORD)),+PW)$(if $(filter 1,$(DEBUG)),+DBG)$(if $(filter 1,$(NO_GATE)),+NOGATE)
 CFW_DATE := $(shell date +%y%m%d)
 CFLAGS += -DVERSION='"$(CFW_VER)"' -DCFW_BUILD='"D890 $(CFW_KIND) $(CFW_DATE)"'
 

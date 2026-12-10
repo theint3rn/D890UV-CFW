@@ -40,6 +40,7 @@ typedef enum {
 #define DSP_XH         148          /* MF input ring: >= DSP_HIST + 12 (half a symbol at 10 sps + 2) + DSP_MAX_TAPS */
 #define DSP_REBASE     1024         /* sample index kept below 2 x this (float timing precision) */
 #define DSP_MAX_SYNC   48
+#define DSP_PRE_LEN    12           /* NXDN preamble (TS 1-A 4.4.3, 0x5775FD): 12 symbols right before the FSW */
 
 typedef struct {
     const char *name;
@@ -95,6 +96,8 @@ typedef struct {
     uint32_t since_sync;        /* symbols since the last sync */
     float    sr[2 * DSP_MAX_SYNC];  /* last strobes (raw) for the correlator; mirrored (sr[i] == sr[i + DSP_MAX_SYNC])
                                      * so a sync-length window is contiguous */
+    float    srm[2 * DSP_MAX_SYNC]; /* same for the mid samples (half a symbol earlier): sync search on both strobe
+                                     * phases until lock, see strobe() */
     uint8_t  sri;
     /* sync-word levels (+-1 / +-3, from dsp_init) and their sums, so the per-strobe correlator does no bit
      * unpacking; same values and summation order as before (bit-exact) */
@@ -105,6 +108,16 @@ typedef struct {
     /* stats */
     float    evm;               /* mean square error to the nearest level (level units^2) */
     uint32_t syms, syncs;
+    uint32_t mid_acq;           /* syncs found on the mid samples (timing moved half a symbol) */
+    bool     mid_ok;            /* the mode has a sync word of >= 20 symbols: mid-sample search on */
+    /* NXDN acquisition (see pre_check): the last strobes at 4 phases t, t - T/4, t - T/2, t - 3T/4, mirrored like sr */
+    bool     pre_ok;            /* NXDN48 / NXDN96: preamble search until lock */
+    uint8_t  pri;
+    float    pr[4][2 * DSP_PRE_LEN];
+    int8_t   plv[DSP_PRE_LEN];  /* preamble levels */
+    float    psp, pspp;         /* their sum and sum of squares */
+    float    pc0;               /* the on-time correlation of the previous strobe */
+    uint32_t pre_jumps;         /* strobe moves made on the preamble */
     float    last_corr;
     uint8_t  quiet;             /* consecutive strobes at ~zero deviation (TDMA gap) */
     uint8_t  post_quiet;        /* strobes since the last gap */

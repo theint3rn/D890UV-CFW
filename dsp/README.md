@@ -25,6 +25,39 @@ Polarity: detected from the sync word, except DMR, whose voice and data sync wor
 (so polarity cannot be told from them): DMR uses the configured polarity (cfw Menu > RX polarity). While locked,
 sync words of the other polarity are ignored.
 
+Acquisition on both strobe phases (2026-12-08). Flat input before a call freezes the timing loop, so a fresh demod
+starts at whatever symbol phase the first sample gives it. Half a symbol off, the Gardner error is ~0 (an unstable
+balance point the loop leaves only slowly), and the DMR header sync comes after 54 symbols: from start phases near
+that point the first sync word went by on the wrong samples. The strobe already computes the sample half a symbol
+earlier (`mid`, for the Gardner error); until lock those go into a second ring (`srm`) and are correlated too. A hit
+there moves the strobes half a symbol (`t_next -= sps/2`) and continues on the mid sequence (`mid_acq` counts them).
+Only words of >= 20 symbols take part (DMR, P25, YSF, D-STAR 24, P25P2 20): the short ones (NXDN 10, D-STAR 15,
+M17 8/16) are accepted on an exact hard match, which the in-between mid samples of random data meet by chance
+(`test_tx` M17 went from BER 4e-3 to 0.4 in a first version). NXDN and M17 output is unchanged (bit-exact).
+Cost: 392 B RAM per demod, one more correlation per strobe while unlocked.
+
+First sync word missed, 10 start phases x 4 noise seeds, cfw TX capture + white noise (`test/phase_sweep.c`,
+`make ../build_streams/phase_sweep`; more in docs/OPTIMIZE.md "DMR first-sync acquisition"):
+
+| Mode | clean before -> after | -104 dBm | -112 dBm | -116 dBm |
+|---|---|---|---|---|
+| DMR | 4/40 -> 0/40 | 5 -> 0 | 9 -> 0 | 17 -> 8 |
+| P25 | 16/40 -> 0/40 | 15 -> 0 | 15 -> 0 | 18 -> 1 |
+| YSF | 20/40 -> 0/40 | 23 -> 3 | 23 -> 5 | 23 -> 8 |
+| D-STAR, P25P2, M17, NXDN48, NXDN96 | unchanged | unchanged | unchanged | unchanged |
+
+NXDN acquisition on the preamble (2026-12-09). NXDN's first FSW comes only 38 symbols into a call, before the loop
+has settled, and missed at 6-7 of 10 start phases even clean. The 10-symbol FSW is too short for the mid ring, and
+a match after the fact would come too late: the protocol layer looks for the FSW in the symbols already put out.
+Until lock the demod looks for the standard 12-symbol preamble (0x5775FD, right before the FSW) at 4 strobe phases
+(t, t - T/4, t - T/2, t - 3T/4: 2 more interpolations per symbol); on a clear inner peak (correlation >= 0.90,
+hard decisions at most 1 symbol off, 0.05 above the strobes before and after) the strobes move there, refined
+between the phases, before the FSW comes (`pre_check`, counter `pre_jumps`). First FSW missed of 40, before -> after:
+NXDN48 clean 24 -> 0, -104 dBm 22 -> 1, -108 23 -> 8, -112 33 -> 30; NXDN96 28 -> 0, 21 -> 1, 24 -> 3, 28 -> 11,
+-116 32 -> 22. Other modes and all host test outputs unchanged. Details in docs/OPTIMIZE.md "NXDN first-sync
+acquisition (2026-12-09)". Tried and dropped: a faster pre-sync loop gain (erratic), and a feed-forward Gardner
+S-curve estimate at the 4 phases (too noisy on random data at alpha 0.2: symbol slips in `test_tx`).
+
 H-DQPSK (P25 Phase 2 outbound): the integral of the instantaneous frequency over one symbol is the phase step
 (±π/4, ±3π/4), so integrate-and-dump of the discriminator gives a 4-level signal with the same 1:3 ratio and the
 4FSK chain applies. The cost: FM-discriminator noise (clicks) and ISI, because the RRC-shaped complex symbols are

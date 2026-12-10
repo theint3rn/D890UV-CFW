@@ -310,6 +310,222 @@ Found and fixed on the way (the tests were failing before the optimisation too):
   walks up to 490 KB, which cost about 1 CPU point in every mode. So it only runs when a test or debugger sets
   `g_stack_scan`; `arena_stress_test.py` does that. It is not in HW builds. Size: +24 to +120 B per D890 build.
 
+## Carrier gate (digital RX idle)
+
+The MCU-DSP demodulator used to run on every ADC sample in the digital modes, even with no signal on the channel.
+That cost 8-18 % CPU at idle, against 4.6 % in FM. Now `hal/dsp_backend.c` runs it only while the RF chip reports a
+signal. Both radios share this code.
+
+* **Gate open:** checked every 20 ms. It opens at once on the carrier flag (reg 0x0E bit 14) **or** on RSSI (reg
+  0x02) >= the tracked noise floor + 12 raw steps (6 dB in the assumed 0.5 dB/step scale). The floor is the lowest
+  RSSI seen since boot, capped at 0x46, the stock squelch-close minimum. The RSSI rule matters because a high user
+  squelch level can drive the carrier flag, and the gate must not hide a weak digital signal behind it.
+* **On opening:** the demodulator starts fresh, as on a channel select, 40 ms back in the ADC ring (the ring holds
+  80 ms). The start of the transmission is therefore not lost. The ADC ring keeps running while the gate is closed;
+  only the demod work is skipped.
+* **Never cuts a call:** while the demod is locked to sync or the protocol reports a voice call, the gate is held
+  open. It closes only after 1 s with no carrier, no RSSI, no lock and no call.
+* **Trunking / scan:** a control channel has a continuous carrier, so the gate stays open there. Every retune (scan
+  step, trunk grant, back to the control channel) goes through `db_start_rx`. That resets the gate, and the next
+  20 ms poll decides it again for the new frequency.
+* **Switch:** `make NO_GATE=1` (`CFW_NO_CARRIER_GATE`, build dir suffix `_nogate`, kind `+NOGATE`) builds without the
+  gate. At run time, `g_dspb_gate_off = 1` holds it open. Test counters: `g_dspb_syncs`, `g_dspb_gate_opens`,
+  `g_dspb_gate_ms`. EMU=1 builds take their symbols from the emulator FIFO, so the gate does not apply there.
+
+CPU, gate vs `NO_GATE=1`, same tree (`opt_perf.py`). RX idle changes; RX call, TX, boot, switch and UI are
+unchanged to within 0.1 point:
+
+| mode | D890UV RX idle % before → after | D168UV RX idle % before → after |
+|---|---|---|
+| fm | 4.6 → 4.6 | 4.1 → 4.1 |
+| dmr | 17.7 → **2.1** | 17.7 → **1.6** |
+| nxdn | 9.5 → **2.1** | 9.3 → **1.6** |
+| nxdn96 | 11.1 → **2.1** | 11.2 → **1.6** |
+| p25 | 8.6 → **2.0** | 8.6 → **1.5** |
+| p25p2 | 9.1 → **2.0** | 9.3 → **1.5** |
+| dstar | 10.7 → **2.1** | 10.5 → **1.6** |
+| ysf | 8.3 → **2.1** | 8.4 → **1.6** |
+| m17 | 12.6 → **2.0** | 12.6 → **1.6** |
+
+Digital idle is now below FM: FM still runs its audio path all the time.
+
+**Threshold and margin** (`tools/gate_test.py`): this test uses the emulator's weak-signal model
+(`analog CnrFloorDbm -121`: Gaussian discriminator noise, CNR 0 dB at -121 dBm) and `rf0 SquelchFlag true`, under
+which the carrier flag only shows above the stock squelch threshold. Below that threshold the gate has to open on
+RSSI alone.
+
+Each mode is tested from -104 to -124 dBm, with the gate forced open and with the gate working. Each case runs with
+4 noise seeds and 4 call start phases. The gate opened at every level in every run, down to -124 dBm. Sensitivity is
+the lowest level where at least half the forced-open runs decode the caller ID:
+
+| mode | sensitivity (D890UV / D168UV) | gate opens at | margin |
+|---|---|---|---|
+| dmr, nxdn, p25p2 | -112 dBm | -124 dBm | 12 dB |
+| nxdn96, p25, dstar, m17 | -116 dBm | -124 dBm | 8 dB |
+| ysf | -120 dBm | -124 dBm | 4 dB |
+
+The gated demodulator decodes as many calls and finds as many sync words as the forced-open one. In the
+**late-entry** runs the capture starts 40 % into the call, and those decode the same with and without the gate.
+
+*Caveat:* the RSSI scale (0.5 dB/step from -160 dBm) and the emulator's noise floor (-130 dBm, raw 60) are
+assumptions, not measured. On a real radio the floor is tracked, so the rule is "6 dB above the quietest RSSI seen".
+Check the open level once on hardware with a signal generator into a dummy load: the gate should open (see
+`g_dspb_gate_opens`) at or below the level where DMR first decodes.
+
+**Result per radio:**
+* D890UV: PASS for all 8 modes.
+* D168UV: 7 modes PASS. DMR was marked FAIL by the test's strict rule: in 2 to 4 of 10 start phases the gated runs
+  missed the first sync word, against 0 to 1 forced-open. With the acquisition fix: 8/8 PASS.
+
+*Update 2026-12-08:* the start-phase miss below is fixed in the demodulator (see "DMR first-sync acquisition"); with
+the fix `gate_test.py` passes DMR on both radios (table below).
+
+**Why the D168UV DMR result was not a gate fault.** The demodulator input before a signal is flat. Flat input freezes
+the timing loop, so whether a fresh DMR demod catches the first sync word (the header) depends only on the symbol
+phase it happens to start on.
+* Offline (`capdecode` on the dumped demod input): flat lead-ins of 5, 28, 45 or 600 ms give exactly the same results.
+  Over 10 phases x 3 noise seeds, the first sync word is lost in 3/30 runs at -104 dBm, 6/30 at -108 and 21/30 at
+  -112, the same with a short lead-in (the gate) as with a long one (forced open).
+* The emulator gives each setup only one fixed phase per seed, so a handful of seeds can land on the bad phases.
+  On the D890UV it went the other way: there the forced-open runs lost the syncs.
+* Improving DMR acquisition so the first sync word does not depend on the start phase is a demodulator change. It is
+  not part of the gate (done since, see "DMR first-sync acquisition").
+
+Tests on the gated tree:
+
+| Test | D890UV | D168UV |
+|---|---|---|
+| 22 builds, warnings | 11/11, 0 | 11/11, 0 |
+| `NO_GATE=1`, EMU=1, HW=1 builds | 0 warnings | 0 warnings |
+| `gate_test.py` (8 modes, 6 levels, 2 late levels, 4 seeds) | PASS | 7/8 PASS (DMR: start phase, see above) |
+| two-radio loop `--simplex --filters --rf-gate --voc 1` | 26/26 | 26/26 |
+| two-radio loop chip voice `--mic --speaker`, 8 digital modes | 16/16 | 16/16 |
+| `nxdn_trunk_emu.py` (EMU=1 ELF) | 4/4 | 4/4 |
+| `arena_stress_test.py --rounds 2` | 5/5 | 5/5 |
+| sms_alias, features, sig (29/29), enc, nxdn_enc, stock_sections, m17_opts | PASS | PASS |
+| `stockfx_test.py` (all runs) | PASS (`alone` 2/2 run on its own, ~39 min) | 36/36 |
+
+Emulator: `analog NoiseSeed N` reseeds the analog model's noise (weak-signal model and StreamGate noise), so a run can
+be repeated with other noise.
+
+Harness note (2026-12-08): `emu/run.py` (both radios) now stops Renode with a wall-clock watchdog (`run_wall`,
+`time.time()`). `timeout(1)` and `subprocess` timeouts use the monotonic clock, which stops while the host sleeps, so a
+run caught by a suspend sat for 13 h. `ui_test.py` limit raised 2400 -> 3600 s (`alone` takes ~39 min on D890).
+
+## DMR first-sync acquisition (2026-12-08)
+
+**Problem.** A fresh demod missed the first DMR sync word (the voice header) for 2 to 4 of 10 sample start phases,
+on both radios, gate or no gate. P25 and YSF had the same problem, even worse.
+
+**Cause.** Flat input before a call freezes the Gardner timing loop (`quiet` rule), so the demod starts strobing at
+whatever phase the first signal sample gives it. Half a symbol off, the Gardner error is ~0: an unstable balance
+point that the PI loop (kp 0.03) leaves only slowly. The DMR header sync comes ~54 symbols after the start of the
+burst, so from start phases near that point the 24-symbol sync word went by on the in-between samples, and its
+correlation stayed under 0.90. The loop settles a few symbols later, so the call then goes on at the next sync.
+
+**Fix** (`dsp/dsp_demod.c`, shared by both radios). The strobe already computes `mid`, the matched-filter sample
+half a symbol earlier, for the Gardner error. Until lock it also goes into a second sync ring (`srm`), and the sync
+words are correlated against that ring when the normal one has no hit. A hit there moves the strobe grid half a
+symbol (`t_next -= sps/2`), copies `srm` into the normal ring and goes on with the mid sequence (counter
+`mid_acq`). Only words of >= 20 symbols take part (DMR, P25, YSF, D-STAR 24, P25P2 20). The short ones (NXDN 10,
+D-STAR 15, M17 8/16) are accepted on an exact hard match, and the in-between samples of random data meet that by
+chance: in a first version `test_tx` M17 plain BER went from 4e-3 to 0.4. Once locked, nothing changes.
+
+**Before / after** (`dsp/test/phase_sweep.c`: cfw TX capture from `gate_test`, 10 start phases at 48 kHz = 0.1
+symbol steps x 4 noise seeds, white noise sd = 750 * 10^(-(dBm+121)/20) ADC counts; a miss = first sync more than
+15 ms after the best clean phase). First sync word missed of 40:
+
+| mode | clean | -104 dBm | -112 dBm | -116 dBm | -120 dBm |
+|---|---|---|---|---|---|
+| DMR | 4 -> 0 | 5 -> 0 | 9 -> 0 | 17 -> 8 | 27 -> 19 |
+| P25 | 16 -> 0 | 15 -> 0 | 15 -> 0 | 18 -> 1 | |
+| YSF | 20 -> 0 | 23 -> 3 | 23 -> 5 | 23 -> 8 | |
+| D-STAR, P25P2, M17, NXDN48, NXDN96 | unchanged | unchanged | unchanged | unchanged | |
+
+D168UV captures give the same numbers. NXDN was left out here (its 10-symbol FSW is too short for the mid ring):
+see "NXDN first-sync acquisition (2026-12-09)".
+
+**Cost.** 392 B RAM per demod (`srm`), ~+200 B flash. CPU (`opt_perf.py`): RX idle and TX unchanged. During RX the
+correlation runs only until lock: DMR +0.2 (21.5 -> 21.7 % D890, 21.6 -> 21.8 % D168), the other modes +0.05 to +0.13.
+
+**Tests** (fixed tree, both radios):
+
+| Test | D890UV | D168UV |
+|---|---|---|
+| 22 builds, warnings | 11/11, 0 | 11/11, 0 |
+| host `test_dsp` BER table, `test_tx` (incl. M17), `nxdn_trunk_test` (122), test-libs | bit-exact vs before | (shared) |
+| `gate_test.py` (8 modes, 6 levels, 2 late levels, 4 seeds) | 8/8 PASS (YSF rerun: 2 cells were host watchdog timeouts) | 8/8 PASS |
+| two-radio loop `--simplex --filters --rf-gate --voc 1` | 26/26 | 26/26 |
+| two-radio loop chip voice `--mic --speaker` | 16/16 | 16/16 |
+| `nxdn_trunk_emu.py` (EMU=1 ELF) | 4/4 | 4/4 |
+| `arena_stress_test.py --rounds 2` | 5/5 | 5/5 (rerun: first run hit host watchdog timeouts) |
+
+`test_dsp` / `test_tx` / `capdecode` need a `gps_fix` / `gps_present` stub to link on the host (they failed to link
+before this change too).
+
+## NXDN first-sync acquisition (2026-12-09)
+
+**Problem.** With a clean signal a fresh NXDN demod missed the first FSW at 6 (NXDN48) or 7 (NXDN96) of 10 start
+phases, on both radios. The call then started one frame (80 / 40 ms) later or more.
+
+**Cause.** As for DMR, the timing loop is frozen on the flat input before a call, so the demod starts at an
+arbitrary symbol phase. The NXDN FSW comes only 38 symbols into a transmission (cfw: 16 filler + 12 preamble
+symbols), and the Gardner loop needs ~100 symbols to pull in from a phase far off (traced: 0.35 symbol off at the
+FSW). The DMR fix (sync search on the mid samples) does not fit: the 10-symbol FSW is accepted on an exact hard
+match, which random data meets on the in-between samples (M17 false matches in the DMR work). And any correction
+after the FSW comes too late here: the NXDN protocol layer looks for the FSW in the symbols already put out.
+
+**Fix** (`dsp/dsp_demod.c` `pre_check`, NXDN48 / NXDN96 only). Until lock the demod also interpolates the samples at
+t - T/4 and t - 3T/4 (t and t - T/2 = mid it has), keeps the last 12 strobes of all 4 phases, and correlates them
+with the standard NXDN preamble (TS 1-A 4.4.3, 0x5775FD = the 12 symbols right before the FSW). In time order the 4
+phases and the previous on-time strobe give 5 correlations a quarter symbol apart. On an inner peak (>= 0.90,
+>= 0.05 above both ends, and at most 1 of the 12 hard decisions off) the strobes move there, refined by a parabola
+through the neighbours, so the FSW that follows is sampled on time. The move is always earlier (1/8 to 7/8 symbol),
+so it puts one in-between symbol into the output; moving later instead sampled the first FSW symbol up to half a
+symbol early. The Gardner loop then carries on as before; once locked nothing changes.
+
+The hard-decision check is what keeps random data out: with correlation alone (or 2 symbols allowed off), random
+data in `test_tx` (modulator rows, never locked) and `test_dsp` triggered moves, each one a symbol slip.
+
+**Tried and dropped:**
+* faster Gardner gain before lock: erratic per phase, worse at some gains (as noted in the DMR section);
+* feed-forward timing from the Gardner S-curve at the 4 phases (leaky average, jump or continuous): very good on the
+  preamble (clean misses 0/40), but too noisy on random data with RRC alpha 0.2 (estimates +-0.4 symbol after 8
+  symbols), and without DC removal wrong under a 1 kHz offset: symbol slips, `test_tx` NXDN modulator BER 0.5.
+
+**Before / after** (`dsp/test/phase_sweep.c`, gate_test TX captures, 10 start phases x 4 noise seeds, first FSW
+more than 15 ms after the best clean phase = missed, of 40; D168UV captures give identical numbers):
+
+| mode | clean | -104 dBm | -108 dBm | -112 dBm | -116 dBm | -120 dBm | FSWs found (all runs, clean) |
+|---|---|---|---|---|---|---|---|
+| NXDN48 | 24 -> 0 | 22 -> 1 | 23 -> 8 | 33 -> 30 | 40 -> 40 | 40 -> 40 | 1572 -> 1600 |
+| NXDN96 | 28 -> 0 | 21 -> 1 | 24 -> 3 | 28 -> 11 | 32 -> 22 | 38 -> 37 | 3084 -> 3120 |
+| DMR, P25, YSF, D-STAR, P25P2, M17 | unchanged (byte-identical sweep output) | | | | | | |
+
+NXDN48 below -108 dBm hardly finds any FSW at all (101 of 1600 at -116 dBm, with or without the change): there the
+symbol errors, not the timing, decide.
+
+**False syncs.** White noise into the NXDN demods, 10 min each at 5 levels (sd 20 .. 2000 counts): NXDN48 14 -> 15,
+NXDN96 41 -> 42 sync words (the same; the gate keeps the demod off on noise anyway). The other modes' TX captures
+(DMR, P25, YSF, D-STAR, P25P2, M17), 20 x each, into both NXDN demods: 0 -> 0.
+
+**Cost.** RAM +408 / +416 B (the demod struct: 4 x 24 floats + preamble levels). Flash +1080 to +1152 B. CPU only
+while unlocked: 2 interpolations and 4 x 12 multiply-adds per symbol.
+Emulator `perf.py` (RX %, both radios): NXDN48 13.5 -> 13.6 / 13.3 -> 13.3, NXDN96 20.2 -> 20.2 / 20.5 -> 20.5,
+other modes within 0.1.
+
+**Tests** (both radios):
+
+| Test | D890UV | D168UV |
+|---|---|---|
+| 22 builds, warnings | 11/11, 0 | 11/11, 0 |
+| host `test_dsp` BER table, `test_tx` (incl. modulator rows), `nxdn_trunk_test` (122), test-libs | byte-identical to before | (shared) |
+| `gate_test` (6 levels, 4 seeds, + late-start) | PASS 8/8; NXDN syncs 362 -> 367, NXDN96 1065 -> 1071, other modes identical | PASS 8/8; NXDN 361 -> 366, NXDN96 1031 -> 1039, other modes identical |
+| `txrx_loop` matrix (`_gatem`) | 26/26 | 26/26 |
+| `txrx_loop` chip (`_gatec`) | 16/16 (P25 A->B timed out once on the host, rerun PASS; P25 code path unchanged) | 16/16 |
+| `nxdn_trunk_emu` (C48/C96/D48/D96) | 4/4 | 4/4 |
+| `arena_stress` | PASS 5/5 | PASS 5/5 |
+
 ## Not done / ideas left
 
 * LCD writes by DMA: the 8080 bus is bit-banged on GPIO pins shared with the keypad rows (PE7-PE14), and there is no

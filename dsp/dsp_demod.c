@@ -126,9 +126,16 @@ void dsp_init(dsp_demod_t *d, dsp_mode_t mode, uint32_t fs_in, const dsp_opts_t 
     if(getenv("KI")) { d->ki = (float)atof(getenv("KI")); }
 #endif
     d->mabs = 0;
+    d->pre_ok = mode == DSP_MODE_NXDN48 || mode == DSP_MODE_NXDN96;
+    for(int i = 0; i < DSP_PRE_LEN; i++) {
+        float p = dsp_level_of((uint8_t)((0x5775FDu >> (2 * (DSP_PRE_LEN - 1 - i))) & 3u));
+        d->plv[i] = (int8_t)p;
+        d->psp += p; d->pspp += p * p;
+    }
     d->evm = 1.0f;
     for(int k = 0; k < 4; k++) { d->mf_i[k] = -1; }
     for(int k = 0; k < d->mi->nsync; k++) {
+        if(d->mi->sync[k].len >= 20) { d->mid_ok = true; }
         float sp = 0, spp = 0;
         for(int i = 0; i < d->mi->sync[k].len; i++) {
             float p = sync_level(d->mi, k, i);
@@ -179,15 +186,15 @@ static float interp(dsp_demod_t *d, float t)
 }
 
 /* correlate the last strobes against the sync words; on a match: polarity, DC and level from a LS fit */
-static void sync_check(dsp_demod_t *d)
+static bool sync_check(dsp_demod_t *d, const float *ring, int minlen)
 {
     const dsp_mode_info_t *mi = d->mi;
     int ylen = -1;
     float sy = 0, syy = 0, syp_of[8];
     for(int s = 0; s < mi->nsync; s++) {
         int len = mi->sync[s].len;
-        if(d->since_sync < (uint32_t)len && d->syncs) { continue; }
-        const float *yw = &d->sr[d->sri + DSP_MAX_SYNC - len];     /* oldest .. newest, contiguous (mirror) */
+        if(len < minlen || (d->since_sync < (uint32_t)len && d->syncs)) { continue; }
+        const float *yw = &ring[d->sri + DSP_MAX_SYNC - len];     /* oldest .. newest, contiguous (mirror) */
         const int8_t *lv = d->slv[s];
         if(len != ylen) {                         /* window sums depend on the length only (DMR: 8 words of 24) */
             sy = 0; syy = 0;
@@ -225,8 +232,9 @@ static void sync_check(dsp_demod_t *d)
         d->since_sync = 0;
         d->syncs++;
         d->last_corr = corr;
-        return;
+        return true;
     }
+    return false;
 }
 
 static uint8_t slice(const dsp_demod_t *d, float yn, int8_t *soft, float *err)
@@ -255,8 +263,75 @@ static float nearest_level(const dsp_demod_t *d, float yn)
     return yn >= 2.0f ? 3.0f : yn >= 0 ? 1.0f : yn >= -2.0f ? -1.0f : -3.0f;
 }
 
-/* one symbol strobe: y = on-time sample, mid = half a symbol earlier */
-static int strobe(dsp_demod_t *d, float y, float mid, uint8_t *sym, int8_t *soft)
+/* NXDN acquisition, until lock. The first FSW comes only 38 symbols into a call (cfw: 16 + 12 preamble symbols),
+ * and the Gardner loop needs longer than that to pull in from a start phase far off (it is frozen on the flat
+ * input before the call, so the start phase is arbitrary). The FSW is too short for the mid-sample search (false
+ * matches on random data), and a match after the fact comes too late anyway: the protocol layer looks for the FSW in
+ * the symbols already put out. So the standard preamble right before the FSW is looked for at 4 strobe phases
+ * (t, t - T/4, t - T/2, t - 3T/4): where it matches (correlation >= 0.90, hard decisions at most 1 symbol off)
+ * clearly better than on the strobes before and after, the strobes move there (refined between the neighbouring
+ * phases) before the FSW comes. Cost while unlocked: 2 more interpolations and 4 x 12 MACs per symbol. */
+#ifdef DSP_TUNE
+static float tunef(const char *n, float v) { const char *e = getenv(n); return e ? (float)atof(e) : v; }
+#define PRE_THR   tunef("PTHR", 0.90f)
+#define PRE_MARG  tunef("PMARG", 0.05f)
+#define PRE_FRAC  ((int)tunef("PFRAC", 1))
+#define PRE_ERR   ((int)tunef("PERR", 1))
+#else
+#define PRE_THR   0.90f
+#define PRE_MARG  0.05f
+#define PRE_FRAC  1
+#define PRE_ERR   1
+#endif
+static void pre_check(dsp_demod_t *d, float y, float q1, float mid, float q3)
+{
+    const float v[4] = { y, q1, mid, q3 };
+    for(int j = 0; j < 4; j++) { d->pr[j][d->pri] = v[j]; d->pr[j][d->pri + DSP_PRE_LEN] = v[j]; }
+    d->pri = (uint8_t)(d->pri + 1u == DSP_PRE_LEN ? 0u : d->pri + 1u);
+    float cr[4];
+    const float n = (float)DSP_PRE_LEN, cpp = d->pspp - d->psp * d->psp / n;
+    for(int j = 0; j < 4; j++) {
+        const float *w = &d->pr[j][d->pri];                    /* oldest .. newest */
+        float sy = 0, syy = 0, syp = 0;
+        for(int i = 0; i < DSP_PRE_LEN; i++) { sy += w[i]; syy += w[i] * w[i]; syp += w[i] * (float)d->plv[i]; }
+        float cyy = syy - sy * sy / n, cyp = syp - sy * d->psp / n;
+        cr[j] = cyy > 0 ? fabsf(cyp) / sqrtf(cyy * cpp) : 0;   /* either polarity */
+    }
+    /* in time order, relative to this strobe: -T (previous on-time), -3T/4, -T/2, -T/4, 0 */
+    const float c[5] = { d->pc0, cr[3], cr[2], cr[1], cr[0] };
+    d->pc0 = cr[0];
+    int b = 1;
+    for(int i = 2; i < 4; i++) { if(c[i] > c[b]) { b = i; } }
+    if(c[b] < PRE_THR || c[b] - c[0] < PRE_MARG || c[b] - c[4] < PRE_MARG) { return; }   /* an inner peak only */
+    {   /* and, like the short sync words, a hard match there, here with at most 1 symbol wrong (random data meets
+         * 0.90 on 12 symbols often; 2 wrong already gave false moves in test_tx / test_dsp) */
+        const float *w = &d->pr[4 - b][d->pri];
+        float sy = 0, syp = 0;
+        for(int i = 0; i < DSP_PRE_LEN; i++) { sy += w[i]; syp += w[i] * (float)d->plv[i]; }
+        float g = (syp - sy * d->psp / n) / cpp, dc = (sy - g * d->psp) / n;
+        int bad = 0;
+        for(int i = 0; i < DSP_PRE_LEN; i++) {
+            float yn = (w[i] - dc) / g;
+            float q = yn >= 2.0f ? 3.0f : yn >= 0 ? 1.0f : yn >= -2.0f ? -1.0f : -3.0f;
+            if(q != (float)d->plv[i]) { bad++; }
+        }
+        if(bad > PRE_ERR) { return; }
+    }
+    float den = c[b - 1] - 2.0f * c[b] + c[b + 1], f = 0;          /* parabola: fraction towards the later phase */
+    if(PRE_FRAC && den < 0) { f = 0.5f * (c[b - 1] - c[b + 1]) / den; if(f > 0.5f) { f = 0.5f; } else if(f < -0.5f) { f = -0.5f; } }
+    /* in symbols, -7/8 .. -1/8: the preamble ended that much before this strobe, so the first FSW symbol is due that
+     * much before the next one. Moving there puts one in-between symbol into the output, but the FSW is sampled on
+     * time (moving later instead would have sampled its first symbol up to half a symbol early). */
+    float del = ((float)b - 4.0f + f) * 0.25f;
+    d->t_next += del * d->sps;
+    d->t_int = 0;
+    d->pc0 = 0;
+    d->pre_jumps++;
+    for(int j = 0; j < 4; j++) { memset(d->pr[j], 0, sizeof d->pr[j]); }
+}
+
+/* one symbol strobe: y = on-time sample, mid = half a symbol earlier; q1 / q3: see pre_check (pq: valid) */
+static int strobe(dsp_demod_t *d, float y, float mid, float q1, float q3, bool pq, uint8_t *sym, int8_t *soft)
 {
     /* coarse estimates (used until a sync word is seen) */
     if(d->quiet < 3) {                           /* not during unmodulated gaps */
@@ -290,9 +365,24 @@ static int strobe(dsp_demod_t *d, float y, float mid, uint8_t *sym, int8_t *soft
     /* sync / lock */
     d->sr[d->sri] = y;
     d->sr[d->sri + DSP_MAX_SYNC] = y;
+    d->srm[d->sri] = mid;
+    d->srm[d->sri + DSP_MAX_SYNC] = mid;
     d->sri = (uint8_t)(d->sri + 1u == DSP_MAX_SYNC ? 0u : d->sri + 1u);
     d->since_sync++;
-    sync_check(d);
+    if(pq) { pre_check(d, y, q1, mid, q3); }
+    if(!sync_check(d, d->sr, 0) && !d->locked && d->mid_ok && sync_check(d, d->srm, 20)) {
+        /* acquisition: the Gardner loop starts at any phase, and half a symbol off its error is ~0 (an unstable
+         * balance point it leaves only slowly). From a start phase near it the first sync word (DMR: after 54
+         * symbols) went by on the wrong samples. The mid samples (half a symbol earlier) matched: move the strobes
+         * there and continue on the mid sequence. Long words only (>= 20 symbols, correlation 0.90): the short ones
+         * (NXDN FSW 10, D-STAR frame sync 15, M17 8/16) are accepted on an exact hard match, which the in-between
+         * mid samples of random data meet by chance (test_tx M17: a false match, timing and level off). */
+        memcpy(d->sr, d->srm, sizeof d->sr);
+        d->t_next -= d->sps * 0.5f;
+        d->prev_sym = mid;
+        y = mid;
+        d->mid_acq++;
+    }
     if(d->since_sync > d->mi->sym_rate * 2u) { d->locked = false; }
 
     float yn = (y - d->dc) / d->gain;
@@ -347,12 +437,18 @@ size_t dsp_process(dsp_demod_t *d, const float *x, size_t n, uint8_t *sym, int8_
             }
             float y = interp(d, d->t_next);
             float mid = interp(d, d->t_next - d->sps * 0.5f);
+            float q1 = 0, q3 = 0;
+            bool pq = d->pre_ok && !d->locked && d->t_next - d->sps * 0.75f >= 0;
+            if(pq) {
+                q1 = interp(d, d->t_next - d->sps * 0.25f);
+                q3 = interp(d, d->t_next - d->sps * 0.75f);
+            }
             if(out < max) {
-                strobe(d, y, mid, &sym[out], &soft[out]);
+                strobe(d, y, mid, q1, q3, pq, &sym[out], &soft[out]);
                 out++;
             } else {
                 uint8_t s; int8_t q;
-                strobe(d, y, mid, &s, &q);
+                strobe(d, y, mid, q1, q3, pq, &s, &q);
             }
         }
     }

@@ -15,6 +15,7 @@ uint32_t dspb_load_x10(void);        /* CPU load of the demod, 0.1 % units, over
 int      dspb_quality(void);         /* 0..100 */
 bool     dspb_locked(void);
 bool     dspb_active(void);
+bool     dspb_gate_open(void);      /* carrier gate: demod running (always true with CFW_NO_CARRIER_GATE) */
 /* TX: modulator -> DAC ring (drivers/dac.c), RF chip keyed like stock; pulls symbols with modem_tx_pull() */
 bool     dspb_tx_start(const cfw_air_t *a, uint32_t tx_hz);
 void     dspb_tx_poll(void);

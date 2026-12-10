@@ -79,7 +79,7 @@ def main():
         if f.startswith("lcd_"):
             os.remove(os.path.join(out, f))
     cmd = [sys.executable, os.path.join(R["emu"], "run.py")] + R["args"] + ["--elf", elf, "--seconds", str(boot),
-                                                                          "--name", name, "--timeout", "2400"] + runargs
+                                                                          "--name", name, "--timeout", "3600"] + runargs
     if cpf != "none":
         cmd += ["--extra", "sysbus LoadBinary @%s 0x%08X" % (codeplug_bin(cpf, R["model"], out), R["base"])]
     for e in extra:

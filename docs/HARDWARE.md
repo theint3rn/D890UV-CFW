@@ -81,6 +81,13 @@ Five wires: **SWDIO, SWCLK, NRST, GND, VTref**. Optionally SWO.
 There are no published test-point maps for these boards, and none were found in the packages here. Do not guess:
 probing a wrong pad on a powered radio can kill it.
 
+**D168UV, found (board "D168UVS 240829 VER7.1", continuity checked by the user, 2026-12-07):** a 4-hole
+through-hole header next to the MCU's top-left corner (component side: beside a "3V3" label, inside a round outline
+with DP / DM / 1V2 pads). From the end nearest the "3V3" label: **1 SWDIO (PA13), 2 GND, 3 SWCLK (PA14), 4 3.3 V (MCU pin 11, VDD_5)**.
+Hole 4 is VTref (sense only; never feed power into it). **NRST is not on the header**: solder a thin wire to MCU
+pin 14 (bottom edge, right after the crystal pins 12/13) or to its 100 nF capacitor pad. Without NRST the J-Link
+cannot connect under reset, and the stock firmware takes PA13/PA14 as key inputs after boot.
+
 1. Read the MCU marking (done for both units: D890 STM32U575**V**IT6, D168 AT32F403A**V**GT7, both LQFP100).
    Re-check on any other unit: a different package letter means different pin numbers.
 2. Look up the pin numbers in the datasheet for that package.

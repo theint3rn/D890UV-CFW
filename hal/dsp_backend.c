@@ -20,6 +20,7 @@ static dsp_demod_t s_d;
 uint8_t g_dbg_sym[CFW_DBG_SYM_SIZE];
 volatile uint32_t g_dbg_sym_wr;
 static bool s_on;
+volatile uint32_t g_dspb_syncs;                     /* demod sync words found since reset (test / debug) */
 static uint32_t s_rd;
 static dsp_opts_t s_opts;
 static uint32_t s_busy_us, s_win_t0, s_load_x10;
@@ -54,10 +55,13 @@ void dspb_set_opts(bool invert, uint16_t deemph_tau_us)
     s_opts.tau_us = (float)deemph_tau_us;
 }
 
+static int s_mode;
+
 void dspb_start(const cfw_air_t *a)
 {
-    int m;
+    int m = 0;
     s_on = dspb_mode_for(a, &m);
+    s_mode = m;
     if(s_on) { dsp_init(&s_d, (dsp_mode_t)m, ADC_FS, &s_opts); }
     s_win_t0 = hal_micros();
     s_busy_us = 0;
@@ -69,7 +73,7 @@ void dspb_stop(void) { s_on = false; }
 void dspb_feed(const volatile uint16_t *adc, uint32_t n, uint32_t stride)
 {
     if(!s_on) { return; }
-    uint32_t t0 = hal_micros();
+    uint32_t t0 = hal_micros(), sy0 = s_d.syncs;
     while(n) {
         uint32_t k = n > 480u ? 480u : n;
         for(uint32_t i = 0; i < k; i++) { s_buf[i] = (float)adc[i * stride] - 2048.0f; }
@@ -86,6 +90,7 @@ void dspb_feed(const volatile uint16_t *adc, uint32_t n, uint32_t stride)
         adc += k * stride;
         n -= k;
     }
+    g_dspb_syncs += s_d.syncs - sy0;
     s_busy_us += hal_micros() - t0;
 }
 
@@ -107,12 +112,80 @@ bool dspb_active(void) { return s_on; }
 /* ---- the backend on the real ADC ring ---- */
 static bool db_supports(const cfw_air_t *a) { return dspb_mode_for(a, NULL); }
 
+/* ---- carrier gate (docs/OPTIMIZE.md "Carrier gate"): no demod work while there is no RF signal ----
+ * The ADC ring keeps filling; every 20 ms the RF chip is asked for carrier (reg 0x0E bit 14) and RSSI (reg 0x02).
+ * Open at once on carrier, or on RSSI >= the tracked noise floor + GATE_RAW (6 dB in the assumed 0.5 dB scale), so a
+ * high user squelch level (which may drive the carrier flag) never hides a weak digital signal. When the gate opens
+ * the demodulator starts fresh (as on a channel select) GATE_BACK samples back in the ring, so the start of the
+ * transmission is not lost. Closed only after GATE_TAIL_MS with no carrier, no RSSI, no demod lock and no call.
+ * CFW_NO_CARRIER_GATE builds (or g_dspb_gate_off = 1 at run time) keep the demod running all the time. */
+#ifdef CFW_NO_CARRIER_GATE
+bool dspb_gate_open(void) { return s_on; }
+static bool gate_update(void) { return true; }
+static void gate_reset(void) { }
+#else
+#define GATE_POLL_MS  20u
+#define GATE_TAIL_MS  1000u
+#define GATE_RAW      12u                           /* RSSI raw steps above the floor */
+#define GATE_FLOOR0   0x46u                         /* initial floor cap: stock squelch-close minimum */
+#ifndef GATE_BACK
+#define GATE_BACK     (ADC_FS / 25u)                /* 40 ms of samples (ring: 80 ms) */
+#endif
+volatile uint8_t g_dspb_gate_off;
+volatile uint32_t g_dspb_gate_opens;                /* closed -> open transitions (test / debug) */
+volatile uint32_t g_dspb_gate_ms;                   /* hal_millis() of the last opening (test / debug) */
+static bool s_gate;
+static uint32_t s_gate_poll_ms, s_gate_seen_ms;
+static uint16_t s_rssi_floor = GATE_FLOOR0;
+
+bool dspb_gate_open(void) { return s_gate; }
+
+static bool gate_signal(void)
+{
+    bool car = rf_carrier(0);
+    uint16_t rs = rf_rssi(0);
+    if(rs < s_rssi_floor) { s_rssi_floor = rs; }
+    return car || rs >= s_rssi_floor + GATE_RAW;
+}
+
+/* true = run the demod on the new samples */
+static bool gate_update(void)
+{
+    uint32_t now = hal_millis();
+    if(g_dspb_gate_off) { s_gate = true; s_gate_seen_ms = now; return true; }
+    if(s_gate && (s_d.locked || modem_call_info()->voice)) { s_gate_seen_ms = now; }
+    if(now - s_gate_poll_ms >= GATE_POLL_MS) {
+        s_gate_poll_ms = now;
+        if(gate_signal()) {
+            if(!s_gate) {                            /* open: fresh demod, from GATE_BACK samples back */
+                dsp_init(&s_d, (dsp_mode_t)s_mode, ADC_FS, &s_opts);
+                s_rd = (adc_write_frame() + ADC_RING_FRAMES - GATE_BACK) % ADC_RING_FRAMES;
+                g_dspb_gate_opens++;
+                g_dspb_gate_ms = now;
+            }
+            s_gate = true;
+            s_gate_seen_ms = now;
+        } else if(s_gate && now - s_gate_seen_ms >= GATE_TAIL_MS) {
+            s_gate = false;
+        }
+    }
+    return s_gate;
+}
+
+static void gate_reset(void)
+{
+    s_gate = false;                                  /* decided at the first poll */
+    s_gate_poll_ms = hal_millis() - GATE_POLL_MS;
+}
+#endif
+
 static void db_start_rx(const cfw_air_t *a, uint32_t hz)
 {
     rf_set_freq(0, hz);
     rf_rx_fm(0, a->channel_bw_hz > 12500);          /* FM receive path = discriminator on ADC1 ch1 */
     dspb_start(a);
     s_rd = adc_write_frame();
+    gate_reset();
 }
 
 /* ---------------- TX ---------------- */
@@ -196,6 +269,7 @@ static void db_poll(void)
 {
     if(s_tx) { dspb_tx_poll(); load_update(); return; }
     if(!s_on) { return; }
+    if(!gate_update()) { s_rd = adc_write_frame(); load_update(); return; }
     uint32_t w = adc_write_frame();
     const volatile uint16_t *ring = adc_ring();
     while(s_rd != w) {

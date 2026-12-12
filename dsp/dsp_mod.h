@@ -31,6 +31,7 @@ typedef struct {
     float    u;                          /* time in symbols, relative to sym index base */
     float    lv[2 * DSP_MOD_SPAN + 2];   /* levels of symbols base-SPAN .. base+SPAN+1 */
     int      ended;                      /* symbols flushed after the source ended (0 = running) */
+    int8_t   jlo, jhi;                   /* the only symbol offsets whose pulse term can be non-zero (dsp_mod_init) */
     bool     done;
 } dsp_mod_t;
 

@@ -48,6 +48,31 @@ static float level_of(dsp_mode_t m, uint8_t s)
     return dsp_level_of(s);
 }
 
+/* The symbol offsets j whose term pulse(u - j) can be non-zero, for any u in [0, 1). pulse() is non-zero only for
+ * 0 < x < TAB - 1 with tab[i] or tab[i + 1] non-zero (i = (int)x), i.e. x in [nz0 - 1, nz1 + 1) for the first / last
+ * non-zero entries nz0 / nz1. x = ((u - j) + SPAN) * RES is computed in float, but rounding is monotonic and the ends
+ * are exact, so u in [0, 1) gives x in [(SPAN - j) RES, (SPAN + 1 - j) RES]. Terms outside [jlo, jhi] are exactly +0
+ * (and adding a zero term never changes the sum, which cannot be -0), so skipping them keeps every output bit:
+ * RRC / C4FM 8 of 10 terms, GMSK 5, the P25 Ph2 1RC pulse 2. */
+static void term_range(dsp_mod_t *m)
+{
+    int nz0 = -1, nz1 = -1;
+    for(int i = 0; i < DSP_MOD_TAB; i++) { if(m->tab[i] != 0) { if(nz0 < 0) { nz0 = i; } nz1 = i; } }
+    m->jlo = 1; m->jhi = 0;                             /* empty: all-zero table */
+    if(nz0 < 0) { return; }
+    float lo = (float)(nz0 - 1), hi = (float)(nz1 + 1);  /* x in [lo, hi) and 0 < x < TAB - 1 */
+    if(lo < 0) { lo = 0; }
+    if(hi > (float)(DSP_MOD_TAB - 1)) { hi = (float)(DSP_MOD_TAB - 1); }
+    bool any = false;
+    for(int j = -DSP_MOD_SPAN; j <= DSP_MOD_SPAN + 1; j++) {
+        float a = (float)((DSP_MOD_SPAN - j) * DSP_MOD_RES), b = (float)((DSP_MOD_SPAN + 1 - j) * DSP_MOD_RES);
+        if(b >= lo && a < hi && b > 0 && a < (float)(DSP_MOD_TAB - 1)) {   /* [a, b] meets [lo, hi) and (0, TAB - 1) */
+            if(!any) { m->jlo = (int8_t)j; any = true; }
+            m->jhi = (int8_t)j;
+        }
+    }
+}
+
 void dsp_mod_init(dsp_mod_t *m, dsp_mode_t mode, uint32_t fs)
 {
     memset(m, 0, sizeof *m);
@@ -59,6 +84,7 @@ void dsp_mod_init(dsp_mod_t *m, dsp_mode_t mode, uint32_t fs)
 #ifndef CFW_HOST
     if(mi->filter == DSP_F_GAUSS) {                   /* final (normalised) table, same bits as computed */
         memcpy(m->tab, k_gmsk_tab_bits, sizeof m->tab);
+        term_range(m);
         return;
     }
 #endif
@@ -79,12 +105,22 @@ void dsp_mod_init(dsp_mod_t *m, dsp_mode_t mode, uint32_t fs)
         for(int k = -DSP_MOD_SPAN; k <= DSP_MOD_SPAN; k++) { s += m->tab[DSP_MOD_SPAN * DSP_MOD_RES + k * DSP_MOD_RES]; }
         for(int i = 0; i < DSP_MOD_TAB; i++) { m->tab[i] /= s; }
     }
+    term_range(m);
 }
 
 static float pulse(const dsp_mod_t *m, float t)
 {
     float x = (t + DSP_MOD_SPAN) * DSP_MOD_RES;
     if(x <= 0 || x >= DSP_MOD_TAB - 1) { return 0; }
+    int i = (int)x;
+    float f = x - (float)i;
+    return m->tab[i] + f * (m->tab[i + 1] - m->tab[i]);
+}
+
+/* pulse() for a t whose x is known to lie strictly inside (0, TAB - 1): the same arithmetic without the range test */
+static inline float pulse_in(const dsp_mod_t *m, float t)
+{
+    float x = (t + DSP_MOD_SPAN) * DSP_MOD_RES;
     int i = (int)x;
     float f = x - (float)i;
     return m->tab[i] + f * (m->tab[i + 1] - m->tab[i]);
@@ -106,8 +142,22 @@ size_t dsp_mod_run(dsp_mod_t *m, float *hz, size_t n, dsp_mod_pull_t pull, void 
     size_t k = 0;
     while(k < n && !m->done) {
         /* lv[SPAN] is the symbol whose instant is u = 0 */
+        /* terms j = jlo..jhi in this order (the others are exactly 0, term_range). For j in [IN_LO, IN_HI] = [2 - SPAN,
+         * SPAN - 1], x lies in [(SPAN - j) RES, (SPAN + 1 - j) RES], strictly inside (0, TAB - 1): no range test needed */
+        enum { IN_LO = -DSP_MOD_SPAN + 2, IN_HI = DSP_MOD_SPAN - 1 };
+        const int jlo = m->jlo, jhi = m->jhi;
+        const int ilo = jlo > IN_LO ? jlo : IN_LO, ihi = jhi < IN_HI ? jhi : IN_HI;
         float f = 0;
-        for(int j = -DSP_MOD_SPAN; j <= DSP_MOD_SPAN + 1; j++) {
+        int j = jlo;
+        for(; j <= jhi && j < ilo; j++) {
+            float a = m->lv[j + DSP_MOD_SPAN];
+            if(a != 0) { f += a * pulse(m, m->u - (float)j); }
+        }
+        for(; j <= ihi; j++) {
+            float a = m->lv[j + DSP_MOD_SPAN];
+            if(a != 0) { f += a * pulse_in(m, m->u - (float)j); }
+        }
+        for(; j <= jhi; j++) {
             float a = m->lv[j + DSP_MOD_SPAN];
             if(a != 0) { f += a * pulse(m, m->u - (float)j); }
         }

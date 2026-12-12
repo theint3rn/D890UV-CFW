@@ -27,7 +27,14 @@
 typedef COMP codec2_fft_cpx;
 #include "kiss_fftr.h"
 
-#ifdef USE_KISS_FFT
+#if defined(USE_KISS_FFT) && defined(CFW_C2_FFT)
+/* cfw change (CFW_C2_FFT): the cfw radix-4 FFT (../c2_fft.h) instead of kiss_fft, same unscaled kiss conventions,
+ * so USE_KISS_FFT stays defined for sine.c / quantise.c. Every cfw change in this file is marked CFW_C2_FFT. */
+#include "c2_fft.h"
+typedef c2fftr_cfg codec2_fftr_cfg;
+typedef c2fft_cfg codec2_fft_cfg;
+typedef float codec2_fft_scalar;
+#elif defined(USE_KISS_FFT)
 #include "kiss_fft.h"
 typedef kiss_fftr_cfg codec2_fftr_cfg;
 typedef kiss_fft_cfg codec2_fft_cfg;
@@ -50,7 +57,9 @@ typedef codec2_fft_struct* codec2_fft_cfg;
 
 static inline void codec2_fftr(codec2_fftr_cfg cfg, codec2_fft_scalar* in,
                                codec2_fft_cpx* out) {
-#ifdef USE_KISS_FFT
+#if defined(USE_KISS_FFT) && defined(CFW_C2_FFT)
+  c2fftr(cfg, in, out); /* CFW_C2_FFT */
+#elif defined(USE_KISS_FFT)
   kiss_fftr(cfg, in, (kiss_fft_cpx*)out);
 #else
   arm_rfft_fast_f32(cfg->instance, in, (float*)out, cfg->inverse);
@@ -60,7 +69,9 @@ static inline void codec2_fftr(codec2_fftr_cfg cfg, codec2_fft_scalar* in,
 
 static inline void codec2_fftri(codec2_fftr_cfg cfg, codec2_fft_cpx* in,
                                 codec2_fft_scalar* out) {
-#ifdef USE_KISS_FFT
+#if defined(USE_KISS_FFT) && defined(CFW_C2_FFT)
+  c2fftri(cfg, in, out); /* CFW_C2_FFT */
+#elif defined(USE_KISS_FFT)
   kiss_fftri(cfg, (kiss_fft_cpx*)in, out);
 #else
   arm_rfft_fast_f32(cfg->instance, (float*)in, out, cfg->inverse);
@@ -77,7 +88,9 @@ void codec2_fftr_free(codec2_fftr_cfg cfg);
 
 static inline void codec2_fft(codec2_fft_cfg cfg, codec2_fft_cpx* in,
                               codec2_fft_cpx* out) {
-#ifdef USE_KISS_FFT
+#if defined(USE_KISS_FFT) && defined(CFW_C2_FFT)
+  c2fft(cfg, in, out); /* CFW_C2_FFT */
+#elif defined(USE_KISS_FFT)
   kiss_fft(cfg, (kiss_fft_cpx*)in, (kiss_fft_cpx*)out);
 #else
   memcpy(out, in, cfg->instance->fftLen * 2 * sizeof(float));

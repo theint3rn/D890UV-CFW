@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define VOC_CODEC2_POOL_3200 (32u * 1024u)   /* ARM: 30692 B high-water (3200 and 1600) + 32 B cookie, see README */
+#define VOC_CODEC2_POOL_3200 (12u * 1024u)   /* ARM: 11204 B high-water (3200 and 1600, c2_fft) + 32 B cookie, see README */
 
 /* mode = 3200 or 1600. Returns false if out of memory. The pool may be a per-mode arena slot: its first 16 bytes
  * hold a cookie, and once the slot is zeroed or reused the handle is dropped by itself (voc_codec2_ready() false,

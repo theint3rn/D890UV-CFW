@@ -173,8 +173,8 @@ to 16–47 % (see the TX column). Measured TX work is now separable from polling
 
 ### Compiler flags
 * `HOT_CFLAGS ?= -O2` on `HOT_OBJS`, the objects that carry the CPU time (profiler): `dsp_demod`, `dsp_mod`, `gfx`,
-  `dsp_backend`, `tonemeter`, `voc_sine`, `imbe_dec`, `imbe_enc` and the Codec 2 `kiss_fft`, `kiss_fftr`, `nlp` and
-  `lsp`. Everything else stays `-Os` (`COLD_OPT`). Compared with all of `-Os`: about 10–15 % less RX CPU.
+  `dsp_backend`, `tonemeter`, `voc_sine`, `imbe_dec`, `imbe_enc` and the Codec 2 FFT (`kiss_fft`, `kiss_fftr`; since
+  2026-12-10 `c2_fft`), `nlp` and `lsp`. Everything else stays `-Os` (`COLD_OPT`). Compared with all of `-Os`: about 10–15 % less RX CPU.
 * Tried and not kept:
   * `-O2` on the protocol libraries (`proto/`): +17 KB for 0.2–0.5 percentage points of CPU.
   * `-O2` on all of `voc/`, `hal/voice.c` and `gfx`: the objects with < 1 % CPU share each (Codec 2 quantise / codec2
@@ -320,6 +320,8 @@ signal. Both radios share this code.
   0x02) >= the tracked noise floor + 12 raw steps (6 dB in the assumed 0.5 dB/step scale). The floor is the lowest
   RSSI seen since boot, capped at 0x46, the stock squelch-close minimum. The RSSI rule matters because a high user
   squelch level can drive the carrier flag, and the gate must not hide a weak digital signal behind it.
+  YSF channels also have a weak tier (2 dB over the mean noise reading, two polls in a row), see "YSF carrier-gate
+  margin" in the 2026-12-10 section.
 * **On opening:** the demodulator starts fresh, as on a channel select, 40 ms back in the ADC ring (the ring holds
   80 ms). The start of the transmission is therefore not lost. The ADC ring keeps running while the gate is closed;
   only the demod work is skipped.
@@ -525,6 +527,146 @@ other modes within 0.1.
 | `txrx_loop` chip (`_gatec`) | 16/16 (P25 A->B timed out once on the host, rerun PASS; P25 code path unchanged) | 16/16 |
 | `nxdn_trunk_emu` (C48/C96/D48/D96) | 4/4 | 4/4 |
 | `arena_stress` | PASS 5/5 | PASS 5/5 |
+
+## Codec 2 FFT, TX modulator, YSF gate (2026-12-10)
+
+Three items, both radios (shared code). Before = the NXDN-fix ELFs (2026-12-09), after = the final ELFs of this work.
+
+### CPU (emulator `perf.py`, %)
+
+| mode | D890UV RX idle | D890UV TX | D890UV RX call | D168UV RX idle | D168UV TX | D168UV RX call |
+|---|---|---|---|---|---|---|
+| fm | 4.6 | 6.4 | 6.0 | 4.1 | 5.9 | 5.5 |
+| dmr | 2.1 | 16.3 -> 15.8 | 21.8 | 1.6 | 15.7 -> 15.2 | 21.9 |
+| nxdn | 2.1 | 21.2 -> **19.1** | 13.6 | 1.6 | 20.7 -> **18.5** | 13.3 -> 13.4 |
+| nxdn96 | 2.1 | 32.9 -> **30.7** | 20.2 | 1.6 | 32.5 -> **30.4** | 20.5 -> 20.6 |
+| p25 | 2.0 | 34.0 -> **31.9** | 16.3 | 1.5 -> 1.6 | 33.7 -> **31.6** | 16.6 |
+| p25p2 | 2.0 | 22.9 -> **13.2** | 12.5 | 1.5 -> 1.6 | 22.2 -> **12.6** | 12.7 -> 12.8 |
+| dstar | 2.1 | 33.6 -> **27.2** | 14.4 | 1.6 | 33.1 -> **26.7** | 14.4 |
+| ysf | 2.1 | 21.8 -> **19.7** | 15.2 | 1.6 | 21.2 -> **19.1** | 15.4 |
+| m17 | 2.0 | 44.5 -> **36.7** | 41.0 -> 40.8 | 1.6 | 44.0 -> **36.2** | 41.2 -> 41.0 |
+
+TX: the modulator (all digital modes; P25 Ph2 and D-STAR most, their pulses are short) and, in M17, the
+Codec 2 encoder. RX with a call: M17 -0.2 points (decode gains only 1 %); the rest unchanged.
+
+### Size
+
+| | D890UV | D168UV |
+|---|---|---|
+| flash (base build) | 275,564 -> 276,844 B (+1,280) | 267,752 -> 269,032 B (+1,280) |
+| RAM (base build) | 353,936 -> 333,472 B (**-20,464**) | 212,788 -> 193,332 B (**-19,456**) |
+
+Flash: + the 3 KB twiddle table and `c2_fft.c`, - kiss_fft / kiss_fftr. RAM: the Codec 2 pool shrinks from 32 KB to
+12 KB (D168UV 30,736 -> 11,264 B), so the arena V slot is now sized by IMBE (19,968 B) instead of Codec 2; on the D890UV
+`hal/voice.c`'s fallback pool shrinks as well.
+
+### A. Codec 2 FFT (`voc/codec2/c2_fft.c`)
+
+kiss_fft is replaced by an own radix-4 FFT (`c2_fft.c`, GPL-3.0; see `voc/codec2/README.md`). The only upstream change
+is the FFT wrapper `upstream/codec2_fft.[ch]`: `CFW_C2_FFT` branches, each marked, the rest of the LGPL code is
+untouched and builds as upstream without the define. Same conventions as kiss_fft (unscaled). Gains:
+* the encoder's two complex 512-point FFTs per 10 ms (pitch estimator, analysis DFT) get real input: done as a
+  256-point complex FFT + split + mirror, half the work;
+* twiddles in one const 3 KB table (flash; D168UV: in the zero-wait hot list, `ld/hot_d168.ld`) instead of kiss_fft's
+  per-cfg tables in the pool: **pool 30.7 KB -> 11.2 KB**.
+
+Renode instruction counts (`voc/codec2/bench/run_bench.sh`, `FFT=kiss` for the old build), per 20 ms frame of 3200:
+
+| | M33 (D890UV) | M4F (D168UV) |
+|---|---|---|
+| encode | 451 k -> 337 k (**-25 %**) | 453 k -> 338 k (-25 %) |
+| decode | 377 k -> 373 k (-1 %) | 379 k -> 373 k (-1.4 %) |
+
+Decode was already on kiss_fftr (real FFT); its time is in the per-harmonic synthesis and the post filter, not the
+FFT, so M17 RX gains little. CMSIS-DSP (`arm_rfft_fast_f32`, upstream's `FDV_ARM_MATH` path) was the other option:
+Apache-2.0 is fine in the GPL-3.0 tree, but its init pulls the tables of every length, its inverse is scaled, and it
+does not build for the host tests unchanged; the own FFT needs no vendored code and is the same on host and target.
+
+Checks (`make -C voc/codec2 test`, part of `test-libs`): `test_c2_fft` (vs kiss_fft, every transform, N 8..512:
+relative error ~1.3e-7) and `test_c2_vectors` (Codec 2 built with kiss_fft as the reference and with c2_fft, 4 s
+speech-like signal, 3200 + 1600; tolerances: decoder SNR >= 50 dB and max error <= 32 LSB, >= 90 % identical frames /
+>= 98 % bits, chain segmental SNR >= 10 dB). Measured: **100 % identical encoder bits**, decoder SNR 60 / 70 dB (max
+16 / 2 LSB). The M17 stream from `tools/make_streams.sh` (now c2_fft too) is byte-identical.
+
+### B. TX modulator (`dsp/dsp_mod.c`), bit-exact
+
+The cfw modulator has no zero-stuffed interpolation FIR to make polyphase: per output sample (48 kHz) it sums
+`level x pulse(u - j)` over a 10-symbol window, with `pulse()` read from a 16-points-per-symbol table with linear
+interpolation at the exact fractional time `u`. `u` advances in float by `sym_rate / 48000`, which is not periodic
+for 4800 / 2400 sym/s (8.4 M-sample period in float), so per-phase coefficient tables cannot be bit-exact. What is
+done instead, every output bit unchanged:
+* `term_range()` (at init) works out from the pulse table which window offsets `j` can give a non-zero term for any
+  `u` in [0, 1) (float rounding is monotonic and the ends are exact). The others are exactly +0, and adding +0 never
+  changes the sum (which cannot be -0), so they are skipped: RRC / C4FM 8 of 10 terms, GMSK 5, P25 Ph2 (1RC) 2.
+* for the inner offsets the table index is provably inside the table, so the range test is skipped (`pulse_in`).
+* `dspb_tx_poll`: the DAC ring index wraps by compare instead of a `%` per sample.
+
+Bit-exactness: old and new `dsp_mod.c` side by side, every mode, random symbols with gap symbols and random chunk
+sizes, 264,968 output floats compared bit by bit: 0 differences on the host and on ARM (cfw flags, Renode, Cortex-M33
+and Cortex-M4F). Modulator instructions (same harness, all modes): 93.8 M -> 76.2 M (**-19 %**). Host `test_tx` table
+byte-identical. Whole-call TX captures in the emulator, old vs new ELF: all 8 modes (dmr, nxdn, nxdn96, p25, p25p2, dstar, ysf, m17) on both radios
+0 differing PWM samples (149k-173k samples per call). M17 is identical too, so the new FFT does not change the
+Codec 2 bits of this test call either (`txcmp.py`, scratch harness).
+
+### C. YSF carrier-gate margin
+
+**Cause.** The gate opens on RSSI >= the lowest RSSI seen + 12 raw steps (6 dB): in the emulator (floor -130 dBm,
+0.5 dB / step) at -124 dBm, for every mode. YSF decodes down to -120 dBm, the other modes stop at -112 .. -116 dBm, so
+YSF had 4 dB of margin and the others 8-12 dB. (gate_test's lowest level was -124, so it also could not show more.)
+
+**Fix** (`hal/dsp_backend.c`, YSF channels only): a weak tier. The gate tracks the mean RSSI reading and its mean
+deviation on a closed, quiet channel (EMA 1/16, after 16 polls; reset on every retune) and also opens on RSSI >=
+mean + max(4 raw = 2 dB, 4 deviations) **on two polls in a row** (one noise spike does not open it), starting the
+demod one poll (20 ms) further back. The 6 dB rule and the carrier flag still open at once; other modes are unchanged.
+If the real RSSI is noisy, the deviation term raises the weak level on its own.
+
+YSF, `gate_test.py --modes ysf --levels=-120,...,-130 --seeds 2` (gate on; "o" = seeds where the gate opened):
+
+| | sensitivity (forced open) | lowest level the gate opened | margin | -126 dBm syncs (forced open / gated) | -128 dBm gate opened |
+|---|---|---|---|---|---|
+| D890UV before | -120 dBm | -124 dBm | 4 dB | 3 / 0 | no |
+| D890UV after | -120 dBm | **-128 dBm** | **8 dB** | 3 / 3 | yes (2/2) |
+| D168UV before | -120 dBm | -124 dBm | 4 dB | 3 / 0 | no |
+| D168UV after | -120 dBm | **-128 dBm** | **8 dB** | 3 / 3 | yes (2/2) |
+
+At -130 dBm (within 1 dB of the floor in this model) it stays closed. Gated sync counts equal the forced-open ones
+at every level after the change.
+
+**False openings on noise** (`tools/gate_noise.py`: no signal, `rf0 SquelchFlag true`, the RF model's new opt-in
+RSSI jitter `rf0 RssiJitterDb` = Gaussian sd per read; 0 = the model's constant floor, where neither build ever
+opens). The real chip's RSSI spread is not known (no hardware yet), so this is a sweep:
+
+| YSF channel, 30 s x 2 seeds per cell | jitter 0.5 dB | jitter 1 dB | jitter 2 dB |
+|---|---|---|---|
+| D890UV before / after (of them weak tier) | 0 / 0 (0) | 10 / 10 (0) | 0 / 0 (0) |
+| D168UV before / after (of them weak tier) | 0 / 0 (0) | 12 / 12 (0) | 0 / 0 (0) |
+
+No change: the weak tier never opened on noise. The openings at 1 dB come from the unchanged 6 dB rule (its floor
+is the lowest reading ever seen, so it drifts down with more jitter: at 2 dB it ends up further below the mean and
+opens less). With jitter 0 neither build opens (constant floor). Other modes run the unchanged rule.
+
+### Tests (final ELFs)
+
+| test | D890UV | D168UV |
+|---|---|---|
+| builds (all variants), warnings | 22/22, 0 warnings (both radios together) | |
+| `make test-libs` (host: codec2 FFT + vectors, NXDN trunk, ...) | PASS | (shared) |
+| `make -C dsp test` tables (ber_table, tx_table) | byte-identical to before | (shared) |
+| gate_test, 8 modes, -104..-128 dBm + late, 4 seeds | PASS 8/8 (ysf, m17 rerun after host timeouts) | 7/8, see note |
+| two-radio matrix (txrx_loop gatem) | 26/26 PASS | 26/26 PASS |
+| chip voice (gatec) | 16/16 PASS | 16/16 PASS |
+| nxdn_trunk_emu | PASS | PASS |
+| arena_check stress | PASS 5/5 (V slot 19968 B) | PASS 5/5 |
+| m17_opts_test | PASS | PASS |
+| whole-call TX PWM capture, old vs new ELF, 8 modes | identical | identical |
+
+Note on D168 gate_test: DMR at -112 dBm (the sensitivity edge) decoded 3 of 4 calls with the gate forced
+open and 1 of 4 gated, one under the "minus one run" rule. The DMR gate code is unchanged. The runs are
+deterministic, but the new code timing shifts the demod start phase. With 24 seeds at -112 dBm the new
+ELF decodes 9 forced / 11 gated and the old one 12 / 13, so this is start-phase luck, not a gate loss.
+
+`make -C dsp test` stops at linking `capdecode` (undefined `gps_fix` / `gps_present`: `proto_m17` uses them,
+`host_stubs` lacks them). This happens without these changes too, and the tables are written before that step.
 
 ## Not done / ideas left
 

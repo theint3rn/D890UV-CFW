@@ -26,7 +26,11 @@ __attribute__((section(".isr_vector"), used)) const void *const vectors[16] = {
     &_estack, Reset_Handler, loop, loop, loop, loop, loop, 0, 0, 0, 0, loop, loop, 0, loop, loop };
 
 volatile uint32_t g_done, g_check, g_pool_used;
+#ifdef CFW_C2_FFT
 static uint8_t pool[VOC_CODEC2_POOL_3200] __attribute__((aligned(16)));
+#else
+static uint8_t pool[32u * 1024u] __attribute__((aligned(16)));    /* FFT=kiss: kiss_fft needs ~30.7 KB */
+#endif
 static int16_t pcm[320], out[320];
 
 int main(void)

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Instruction count per frame of the cfw Codec 2 subset on Cortex-M33 (D890UV) and Cortex-M4F (D168UV), in Renode.
 # The test signal generation (sinf) is in MODE 1 and 2 alike and cancels out. Usage: bench/run_bench.sh (from voc/codec2)
+# FFT=kiss bench/run_bench.sh: the same with upstream kiss_fft instead of c2_fft.c (the reference before 2026-12-10).
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 C2=$HERE/..
@@ -8,7 +9,8 @@ IB=$C2/../imbe/bench
 OUT=${OUT:-$C2/build/bench}
 RENODE=${RENODE:-$HOME/.local/opt/renode_1.17.0-portable/renode}
 mkdir -p "$OUT"
-UP="codec2.c codec2_fft.c kiss_fft.c kiss_fftr.c interp.c lpc.c lsp.c nlp.c phase.c postfilter.c quantise.c sine.c pack.c"
+UP="codec2.c codec2_fft.c interp.c lpc.c lsp.c nlp.c phase.c postfilter.c quantise.c sine.c pack.c"
+if [ "${FFT:-c2}" = kiss ]; then UP="$UP kiss_fft.c kiss_fftr.c"; FFTDEF=""; FFTSRC=""; else FFTDEF="-DCFW_C2_FFT"; FFTSRC="$C2/c2_fft.c"; fi
 for cpu in m33 m4; do
   if [ $cpu = m33 ]; then ARCH="-mcpu=cortex-m33 -mfpu=fpv5-sp-d16"; CT=cortex-m33; else ARCH="-mcpu=cortex-m4 -mfpu=fpv4-sp-d16"; CT=cortex-m4; fi
   sed "s/cortex-m33/$CT/" "$IB/bench.repl" > "$OUT/bench_$cpu.repl"
@@ -16,11 +18,11 @@ for cpu in m33 m4; do
   for m in 0 1 2; do
     E="$OUT/b_${cpu}_${c2m}_$m.elf"
     CF="-std=gnu11 -O2 $ARCH -mthumb -mfloat-abi=hard -fsingle-precision-constant -fno-math-errno -ffunction-sections -fdata-sections"
-    DEFS="-DCODEC2_MODE_EN_DEFAULT=0 -DCODEC2_MODE_3200_EN=1 -DCODEC2_MODE_1600_EN=1"
+    DEFS="$FFTDEF -DCODEC2_MODE_EN_DEFAULT=0 -DCODEC2_MODE_3200_EN=1 -DCODEC2_MODE_1600_EN=1"
     SRCS=""; for f in $UP; do SRCS="$SRCS $C2/upstream/$f"; done
     arm-none-eabi-gcc $CF -w $DEFS -include "$C2/c2_port.h" -I"$C2" -I"$C2/upstream" -DMODE=$m -DC2MODE=$c2m -nostartfiles \
       -T"$IB/bench.ld" -Wl,--gc-sections --specs=nano.specs --specs=nosys.specs "$HERE/bench.c" $SRCS \
-      "$C2/gen/codebook.c" "$C2/gen/codebookd.c" "$C2/c2_stubs.c" "$C2/c2_alloc.c" "$C2/voc_codec2.c" -lm -o "$E"
+      "$C2/gen/codebook.c" "$C2/gen/codebookd.c" "$C2/c2_stubs.c" "$C2/c2_alloc.c" "$C2/voc_codec2.c" $FFTSRC -lm -o "$E"
     GD=$(arm-none-eabi-nm "$E" | awk '/ g_done$/ {print "0x"$1}')
     GP=$(arm-none-eabi-nm "$E" | awk '/ g_pool_used$/ {print "0x"$1}')
     cat > "$OUT/r.resc" <<EOR

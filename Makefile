@@ -143,7 +143,7 @@ $(BUILD)/hal/voice.o: CFLAGS += -fbuiltin -fno-math-errno -fsingle-precision-con
 # -O2 there cost ~20 KB for < 2 % CPU. The objects do not track CFLAGS: try other values with an own BUILD_SUFFIX.
 HOT_CFLAGS ?= -O2
 HOT_OBJS := dsp/dsp_demod.o dsp/dsp_mod.o gfx/gfx.o hal/dsp_backend.o voc/tonemeter.o voc/voc_sine.o \
-           voc/imbe/imbe_dec.o voc/imbe/imbe_enc.o voc/codec2/upstream/kiss_fft.o voc/codec2/upstream/kiss_fftr.o \
+           voc/imbe/imbe_dec.o voc/imbe/imbe_enc.o voc/codec2/c2_fft.o \
            voc/codec2/upstream/nlp.o voc/codec2/upstream/lsp.o
 $(addprefix $(BUILD)/,$(HOT_OBJS)): CFLAGS += $(HOT_CFLAGS)
 DEPS := $(OBJS:.o=.d)

@@ -9,7 +9,9 @@
 
 #include "debug_alloc.h"
 
-#ifdef USE_KISS_FFT
+#if defined(USE_KISS_FFT) && defined(CFW_C2_FFT)
+/* cfw change (CFW_C2_FFT): alloc / free / in-place go to ../c2_fft.c; every cfw change in this file is marked */
+#elif defined(USE_KISS_FFT)
 #include "_kiss_fft_guts.h"
 
 #else
@@ -62,7 +64,9 @@ static const arm_cfft_instance_f32* arm_fft_cache_get(const arm_cfft_instance_f3
 #endif
 
 void codec2_fft_free(codec2_fft_cfg cfg) {
-#ifdef USE_KISS_FFT
+#if defined(USE_KISS_FFT) && defined(CFW_C2_FFT)
+  c2fft_free(cfg); /* CFW_C2_FFT */
+#elif defined(USE_KISS_FFT)
   KISS_FFT_FREE(cfg);
 #else
   FREE(cfg);
@@ -72,7 +76,9 @@ void codec2_fft_free(codec2_fft_cfg cfg) {
 codec2_fft_cfg codec2_fft_alloc(int nfft, int inverse_fft, void* mem,
                                 size_t* lenmem) {
   codec2_fft_cfg retval;
-#ifdef USE_KISS_FFT
+#if defined(USE_KISS_FFT) && defined(CFW_C2_FFT)
+  retval = c2fft_alloc(nfft, inverse_fft, mem, lenmem); /* CFW_C2_FFT */
+#elif defined(USE_KISS_FFT)
   retval = kiss_fft_alloc(nfft, inverse_fft, mem, lenmem);
 #else
   retval = MALLOC(sizeof(codec2_fft_struct));
@@ -101,7 +107,9 @@ codec2_fft_cfg codec2_fft_alloc(int nfft, int inverse_fft, void* mem,
 codec2_fftr_cfg codec2_fftr_alloc(int nfft, int inverse_fft, void* mem,
                                   size_t* lenmem) {
   codec2_fftr_cfg retval;
-#ifdef USE_KISS_FFT
+#if defined(USE_KISS_FFT) && defined(CFW_C2_FFT)
+  retval = c2fftr_alloc(nfft, inverse_fft, mem, lenmem); /* CFW_C2_FFT */
+#elif defined(USE_KISS_FFT)
   retval = kiss_fftr_alloc(nfft, inverse_fft, mem, lenmem);
 #else
   retval = MALLOC(sizeof(codec2_fftr_struct));
@@ -113,7 +121,9 @@ codec2_fftr_cfg codec2_fftr_alloc(int nfft, int inverse_fft, void* mem,
   return retval;
 }
 void codec2_fftr_free(codec2_fftr_cfg cfg) {
-#ifdef USE_KISS_FFT
+#if defined(USE_KISS_FFT) && defined(CFW_C2_FFT)
+  c2fft_free(cfg); /* CFW_C2_FFT */
+#elif defined(USE_KISS_FFT)
   KISS_FFT_FREE(cfg);
 #else
   FREE(cfg->instance);
@@ -127,7 +137,9 @@ void codec2_fftr_free(codec2_fftr_cfg cfg) {
 // the reduced usage of RAM and increased performance on STM32 platforms
 // should be worth it.
 void codec2_fft_inplace(codec2_fft_cfg cfg, codec2_fft_cpx* inout) {
-#ifdef USE_KISS_FFT
+#if defined(USE_KISS_FFT) && defined(CFW_C2_FFT)
+  c2fft_inplace(cfg, inout); /* CFW_C2_FFT */
+#elif defined(USE_KISS_FFT)
   // decide whether to use the local stack based buffer for in
   // or to allow kiss_fft to allocate RAM
   // second part is just to play safe since first method

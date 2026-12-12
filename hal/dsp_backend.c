@@ -118,6 +118,10 @@ static bool db_supports(const cfw_air_t *a) { return dspb_mode_for(a, NULL); }
  * high user squelch level (which may drive the carrier flag) never hides a weak digital signal. When the gate opens
  * the demodulator starts fresh (as on a channel select) GATE_BACK samples back in the ring, so the start of the
  * transmission is not lost. Closed only after GATE_TAIL_MS with no carrier, no RSSI, no demod lock and no call.
+ * Weak tier (YSF only, docs/OPTIMIZE.md "YSF carrier-gate margin"): YSF decodes down to about 4 dB above that
+ * 6 dB step, so on a YSF channel the gate also opens on RSSI >= the mean noise reading + max(GATE_WEAK_RAW, 4 x its
+ * mean deviation) seen on two polls in a row (one noise spike does not open it), rewinding one poll further. Mean and
+ * deviation are tracked only while the gate is closed and the reading is below that level.
  * CFW_NO_CARRIER_GATE builds (or g_dspb_gate_off = 1 at run time) keep the demod running all the time. */
 #ifdef CFW_NO_CARRIER_GATE
 bool dspb_gate_open(void) { return s_on; }
@@ -128,6 +132,9 @@ static void gate_reset(void) { }
 #define GATE_TAIL_MS  1000u
 #define GATE_RAW      12u                           /* RSSI raw steps above the floor */
 #define GATE_FLOOR0   0x46u                         /* initial floor cap: stock squelch-close minimum */
+#define GATE_WEAK_RAW 4u                            /* weak tier: 2 dB over the mean noise reading (YSF) */
+#define GATE_WEAK_K   4                             /* ... or 4 mean deviations, if the RSSI is noisier */
+#define GATE_WEAK_N   16u                           /* noise polls needed before the weak tier is used */
 #ifndef GATE_BACK
 #define GATE_BACK     (ADC_FS / 25u)                /* 40 ms of samples (ring: 80 ms) */
 #endif
@@ -137,15 +144,40 @@ volatile uint32_t g_dspb_gate_ms;                   /* hal_millis() of the last 
 static bool s_gate;
 static uint32_t s_gate_poll_ms, s_gate_seen_ms;
 static uint16_t s_rssi_floor = GATE_FLOOR0;
+static int32_t s_nz_mean16, s_nz_dev16;             /* noise reading: mean and mean |deviation|, x16 */
+static uint16_t s_nz_n;
+static uint8_t s_weak_run;                          /* consecutive polls at the weak level */
+volatile uint32_t g_dspb_gate_weak;                 /* openings by the weak tier (test / debug) */
 
 bool dspb_gate_open(void) { return s_gate; }
 
-static bool gate_signal(void)
+static bool gate_weak_mode(void) { return s_mode == DSP_MODE_YSF; }
+
+/* 0 = no signal, 1 = weak tier confirmed (two polls), 2 = carrier / 6 dB step */
+static int gate_signal(void)
 {
     bool car = rf_carrier(0);
     uint16_t rs = rf_rssi(0);
     if(rs < s_rssi_floor) { s_rssi_floor = rs; }
-    return car || rs >= s_rssi_floor + GATE_RAW;
+    if(car || rs >= s_rssi_floor + GATE_RAW) { s_weak_run = 0; return 2; }
+    if(!gate_weak_mode()) { return 0; }
+    int32_t x16 = (int32_t)rs * 16;
+    if(s_nz_n >= GATE_WEAK_N) {
+        int32_t step16 = (int32_t)GATE_WEAK_RAW * 16, kd = GATE_WEAK_K * s_nz_dev16;
+        if(x16 >= s_nz_mean16 + (kd > step16 ? kd : step16)) {
+            if(++s_weak_run >= 2 || s_gate) { s_weak_run = 0; return 1; }   /* open: one poll keeps it open */
+            return 0;
+        }
+    }
+    s_weak_run = 0;
+    if(!s_gate) {                                    /* noise statistics (EMA 1/16), only on a closed, quiet channel */
+        if(s_nz_n == 0) { s_nz_mean16 = x16; s_nz_dev16 = 0; }
+        int32_t d = x16 - s_nz_mean16;
+        s_nz_mean16 += d / 16;
+        s_nz_dev16 += ((d < 0 ? -d : d) - s_nz_dev16) / 16;
+        if(s_nz_n < 0xFFFFu) { s_nz_n++; }
+    }
+    return 0;
 }
 
 /* true = run the demod on the new samples */
@@ -156,11 +188,14 @@ static bool gate_update(void)
     if(s_gate && (s_d.locked || modem_call_info()->voice)) { s_gate_seen_ms = now; }
     if(now - s_gate_poll_ms >= GATE_POLL_MS) {
         s_gate_poll_ms = now;
-        if(gate_signal()) {
+        int sig = gate_signal();
+        if(sig) {
             if(!s_gate) {                            /* open: fresh demod, from GATE_BACK samples back */
+                uint32_t back = GATE_BACK + (sig == 1 ? GATE_POLL_MS * (ADC_FS / 1000u) : 0u);
                 dsp_init(&s_d, (dsp_mode_t)s_mode, ADC_FS, &s_opts);
-                s_rd = (adc_write_frame() + ADC_RING_FRAMES - GATE_BACK) % ADC_RING_FRAMES;
+                s_rd = (adc_write_frame() + ADC_RING_FRAMES - back) % ADC_RING_FRAMES;
                 g_dspb_gate_opens++;
+                if(sig == 1) { g_dspb_gate_weak++; }
                 g_dspb_gate_ms = now;
             }
             s_gate = true;
@@ -176,6 +211,8 @@ static void gate_reset(void)
 {
     s_gate = false;                                  /* decided at the first poll */
     s_gate_poll_ms = hal_millis() - GATE_POLL_MS;
+    s_nz_n = 0;                                      /* new channel: learn its noise reading again */
+    s_weak_run = 0;
 }
 #endif
 
@@ -250,9 +287,10 @@ void dspb_tx_poll(void)
     while(free) {
         uint32_t k = free > 240u ? 240u : free;
         size_t n = s_mod.done ? 0 : dsp_mod_run(&s_mod, s_hz, k, tx_pull, NULL);
-        for(uint32_t i = 0; i < k; i++) {
+        for(uint32_t i = 0, w = s_tx_w; i < k; i++) {          /* w = (s_tx_w + i) % DAC_RING, without a divide */
             float c = i < n ? DSP_MOD_DAC(s_hz[i]) : 2048.0f;
-            ring[(s_tx_w + i) % DAC_RING] = (uint16_t)DAC_CODE((uint16_t)(c < 0 ? 0 : c > 4095 ? 4095 : c));
+            ring[w] = (uint16_t)DAC_CODE((uint16_t)(c < 0 ? 0 : c > 4095 ? 4095 : c));
+            if(++w == DAC_RING) { w = 0; }
         }
         if(s_mod.done) { s_drain += k - (uint32_t)n; }
         s_tx_w = (s_tx_w + k) % DAC_RING;

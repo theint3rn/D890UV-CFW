@@ -130,6 +130,8 @@ int channels_count(void) { return s_ncp + N_BUILTIN; }
 void channel_mode_defaults(channel_t *c)
 {
     c->wide = c->mode == CFW_MODE_FM ? c->wide : false;
+    if(c->mode != CFW_MODE_FM) { c->pager = false; }
+    if(c->pager) { c->wide = true; }                /* POCSAG needs the 25 kHz IF */
     if(c->mode == CFW_MODE_DMR && !c->slot) { c->slot = 1; }
     if(c->mode == CFW_MODE_DMR && !c->talkgroup) { c->talkgroup = 91; }
     if((c->mode == CFW_MODE_P25P1 || c->mode == CFW_MODE_P25P2) && !c->nac) { c->nac = 0x293; }

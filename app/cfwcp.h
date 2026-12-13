@@ -31,6 +31,7 @@ enum {
     CP_SEC_STOCK = 10,          /* stock CPS data (byte stream, CPS only) */
     CP_SEC_CHEXT = 11, CP_SEC_KEYS = 12, CP_SEC_BANDPLAN = 13, CP_SEC_DSTAR_RPT = 14, CP_SEC_DIGISET = 15,
     CP_SEC_M17 = 18,            /* M17 settings, one cp_m17_t (absent / all zero = defaults) */
+    CP_SEC_PAGER = 19,          /* POCSAG pager settings, one cp_pager_t (absent / other version = defaults) */
 };
 
 typedef struct {
@@ -93,7 +94,8 @@ typedef struct { char name[16]; uint32_t first; uint16_t count, pri1, pri2; uint
 /* per-channel digital extensions (only channels that differ from the defaults have one) */
 typedef struct {
     uint16_t channel;
-    uint8_t  vocoder, flags;          /* flags: b0 talkaround (TX on the RX frequency), b1 Wires-X, b2 DMR TDMA direct */
+    uint8_t  vocoder, flags;          /* flags: b0 talkaround (TX on the RX frequency), b1 Wires-X, b2 DMR TDMA direct,
+                                         b3 pager (FM POCSAG: RX only, wide, audio muted, squelch ignored) */
     uint8_t  key;                     /* index into keys, 0xFF none */
     uint8_t  nxdn_rate;               /* 0 NXDN48, 1 NXDN96 */
     uint8_t  dgid_tx;                 /* YSF TX DG-ID, 0xFF = RX DG-ID */
@@ -112,6 +114,25 @@ typedef struct {
     uint8_t  station;                 /* GNSS station type: 0 fixed, 1 mobile, 2 handheld, 15 other */
     char     text[52];                /* TX META text (4 blocks of 13), NUL padded, not NUL ended when 52 long */
 } cp_m17_t;
+/* POCSAG pager settings (section 19, one record; cfw_cps/docs/CODEPLUG.md "Pager settings", docs/POCSAG.md). Absent or
+ * version != CP_PAGER_VERSION = defaults: show all, polarity auto, no RICs. */
+#define CP_PAGER_VERSION  1u
+#define CP_PAGER_MAX_RICS 16u
+typedef struct {
+    uint32_t ric;                     /* 21-bit capcode */
+    uint8_t  func_mask;               /* bit n = function n (0..3); 0 = all */
+    uint8_t  alert;                   /* 0 none, 1..5 alert tone pattern (pager_ric_t.alert) */
+    char     name[12];                /* printable ASCII, NUL padded, not NUL ended when 12 long */
+    uint16_t reserved;
+} cp_pager_ric_t;
+typedef struct {
+    uint8_t  version;                 /* CP_PAGER_VERSION */
+    uint8_t  show;                    /* 0 all messages, 1 listed RICs only */
+    uint8_t  polarity;                /* 0 auto, 1 normal, 2 inverted */
+    uint8_t  nric;                    /* RICs used, 0..16 */
+    uint8_t  reserved[4];
+    cp_pager_ric_t ric[CP_PAGER_MAX_RICS];
+} cp_pager_t;
 typedef struct { char name[16]; uint8_t kind, algid; uint16_t key_id; uint8_t len, pad[3]; uint8_t key[32]; } cp_key_t;
 /* P25 IDEN_UP / NXDN channel plan entry of a trunk system */
 typedef struct { uint16_t trunksys; uint8_t iden, flags; uint32_t base_hz, spacing_hz; int32_t tx_offset_hz;
@@ -139,6 +160,7 @@ _Static_assert(sizeof(cp_chext_t) == 32, "chext");
 _Static_assert(sizeof(cp_key_t) == 56, "key");
 _Static_assert(sizeof(cp_bandplan_t) == 24, "bandplan");
 _Static_assert(sizeof(cp_m17_t) == 64, "m17");
+_Static_assert(sizeof(cp_pager_ric_t) == 20 && sizeof(cp_pager_t) == 328, "pager");
 
 /* reading (memory mapped) */
 bool     cfwcp_check(void);              /* re-validate (magic, version, length, CRC, section bounds) */
@@ -149,7 +171,10 @@ const cp_settings_t *cfwcp_settings(void);
 uint32_t cfwcp_len(void);
 uint32_t cfwcp_crc(void);
 uint32_t cfwcp_generation(void);
-void     cfwcp_apply_radio(void);        /* codeplug radio settings -> g_radio (defaults; persisted edits win) */
+void     cfwcp_apply_radio(void);        /* codeplug radio settings -> g_radio (defaults; persisted edits win); also
+                                            applies the pager settings (cfwcp_apply_pager) */
+const cp_pager_t *cfwcp_pager(void);     /* section 19, NULL = absent / unknown version (defaults) */
+void     cfwcp_apply_pager(void);        /* section 19 (or the defaults) -> pager_cfg_set() (app/pager.c) */
 const cp_chext_t *cfwcp_chext(int channel);                 /* NULL = all defaults */
 const cp_m17_t *cfwcp_m17(void);                            /* section 18, NULL = defaults */
 int      cfwcp_key_count(void);                             /* section 12 keys + the stock key tables (stockcp.h) */

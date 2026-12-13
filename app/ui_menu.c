@@ -19,6 +19,7 @@
 #include "aprs.h"
 #include "sig.h"
 #include "theme.h"
+#include "pager.h"
 
 #define ROW_H   11
 #define TOP_Y   12
@@ -818,12 +819,156 @@ static void sg_select(int i)
 static const char *sg_help(int i) { return i <= SG_MDC ? "TX on this FM channel" : i == SG_CHAN ? "codeplug channel columns" : NULL; }
 static const um_scr_t k_sig = { "SIGNALLING", sg_count, sg_item, sg_select, NULL, NULL, sg_help };
 
+/* ------------------------------------------------------------------ POCSAG pager (app/pager.c) */
+static int s_pv;                                         /* message on the detail view: index when opened ... */
+static uint32_t s_pv_kept;                               /* ... and pager_stats()->kept then (new pages shift it) */
+static int s_pv_top;                                     /* first text line shown */
+static const char *pg_type(uint8_t t) { return t == POCSAG_ALPHA ? "ALPHA" : t == POCSAG_NUMERIC ? "NUMERIC" : "TONE"; }
+static int pv_index(void) { return s_pv + (int)(pager_stats()->kept - s_pv_kept); }
+
+static void pv_draw(void)
+{
+    char t[40], lb[16], *p;
+    pager_msg_t *m = pager_at(pv_index());
+    gfx_clear(C_BLACK);
+    if(!m) { ui_header("PAGE"); gfx_text(4, TOP_Y + 4, "(deleted)", C_GREY, C_BLACK, 1); ui_softkeys(NULL, "BACK"); return; }
+    m->flags &= (uint8_t)~PG_UNREAD;
+    p = fmt_s(t, "PAGE "); fmt_s(p, pager_label(m, lb));
+    ui_header(t);
+    int y = TOP_Y + 3;
+    p = fmt_s(t, "RIC "); p = fmt_u(p, m->ric, 1); p = fmt_s(p, " F"); fmt_u(p, m->func, 1);
+    gfx_text(4, y, t, C_CYAN, C_BLACK, 1); y += 10;
+    p = t;
+    if(m->t) { p = ui_fmt_time(p, m->t, true); *p++ = ' '; }
+    p = fmt_u(p, m->rate, 1); fmt_s(p, "bps");
+    gfx_text(4, y, t, C_GREY, C_BLACK, 1); y += 10;
+    p = fmt_s(t, pg_type(m->type));
+    if(m->fixed) { p = fmt_s(p, " fix"); p = fmt_u(p, m->fixed, 1); }
+    if(m->flags & PG_BAD) { p = fmt_s(p, " ERR"); }
+    if(m->flags & PG_NOEND) { p = fmt_s(p, " NOEND"); }
+    if(m->flags & PG_CUT) { p = fmt_s(p, " CUT"); }
+    if(m->flags & PG_INV) { p = fmt_s(p, " INV"); }
+    gfx_text(4, y, t, (m->flags & (PG_BAD | PG_NOEND | PG_CUT)) ? C_ORANGE : C_GREY, C_BLACK, 1); y += 11;
+    const int cols = (LCD_W - 8) / 6, rows = (LCD_H - 14 - y) / 10;
+    int lines = m->len ? (m->len + cols - 1) / cols : 1;
+    if(s_pv_top > lines - rows) { s_pv_top = lines - rows; }
+    if(s_pv_top < 0) { s_pv_top = 0; }
+    if(!m->len) { gfx_text(4, y, "(tone only)", C_GREY, C_BLACK, 1); }
+    for(int l = s_pv_top; l < lines && l < s_pv_top + rows && m->len; l++, y += 10) {
+        int q = l * cols, k = m->len - q < cols ? m->len - q : cols;
+        memcpy(t, m->text + q, (size_t)k); t[k] = 0;
+        gfx_text(4, y, t, C_WHITE, C_BLACK, 1);
+    }
+    if(lines > rows) {                                    /* scroll bar */
+        int y0 = TOP_Y + 34, hgt = rows * 10, bh = hgt * rows / lines, by = y0 + hgt * s_pv_top / lines;
+        gfx_rect(LCD_W - 1, y0, 1, hgt, C_DGREY);
+        gfx_rect(LCD_W - 1, by, 1, bh < 3 ? 3 : bh, C_YELLOW);
+    }
+    ui_softkeys("DELETE", "BACK");
+}
+static bool pv_key(int i, int k)
+{
+    (void)i;
+    switch(k) {
+    case KEY_UP: case KEY_KNOB_CCW: s_pv_top--; return true;
+    case KEY_DOWN: case KEY_KNOB_CW: s_pv_top++; return true;
+    case KEY_MENU:
+        if(pager_at(pv_index())) { pager_delete(pv_index()); ui_popup("DELETED", "page", C_ORANGE); }
+        pop();
+        return true;
+    default: return false;
+    }
+}
+static const um_scr_t k_pagerview = { NULL, zero, NULL, NULL, pv_key, pv_draw, NULL };
+
+/* receiver counters (pocsag_rx_stats) + store counters + settings, as a list; last row clears the counters */
+enum { PI_SYNC, PI_OK, PI_FIX, PI_BAD, PI_MSG, PI_DISC, PI_KEPT, PI_FILT, PI_OVER, PI_ALERT, PI_SHOW, PI_POL, PI_RICS,
+       PI_CLEAR, PI_N };
+static const char *const k_pi[PI_N] = { "Sync words", "Codewords ok", "Codewords fixed", "Codewords bad", "Decoded",
+                                        "Discarded (noise)", "Stored", "Filtered", "Overwritten", "Alerts", "Show",
+                                        "Polarity", "RICs listed", "Clear counters" };
+static int pi_count(void) { return PI_N; }
+static void pi_item(int i, char *l, char *v)
+{
+    const pocsag_stats_t *d = pocsag_rx_stats();
+    const pager_stats_t *g = pager_stats();
+    const pager_cfg_t *c = pager_cfg();
+    fmt_s(l, k_pi[i]);
+    uint32_t n = 0;
+    switch(i) {
+    case PI_SYNC: n = d->syncs; break;
+    case PI_OK: n = d->cw_ok; break;
+    case PI_FIX: n = d->cw_fixed; break;
+    case PI_BAD: n = d->cw_bad; break;
+    case PI_MSG: n = d->messages; break;
+    case PI_DISC: n = d->discarded; break;
+    case PI_KEPT: n = g->kept; break;
+    case PI_FILT: n = g->filtered; break;
+    case PI_OVER: n = g->overwritten; break;
+    case PI_ALERT: n = g->alerts; break;
+    case PI_SHOW: fmt_s(v, c->show ? "listed" : "all"); return;
+    case PI_POL: fmt_s(v, c->polarity == 1 ? "normal" : c->polarity == 2 ? "inverted" : "auto"); return;
+    case PI_RICS: n = c->nric; break;
+    default: return;
+    }
+    fmt_u(v, n, 1);
+}
+static void pi_select(int i) { if(i == PI_CLEAR) { pager_clear_stats(); ui_popup("PAGER", "counters cleared", C_CYAN); } }
+static const char *pi_help(int i)
+{
+    if(i <= PI_DISC) { return "POCSAG receiver"; }
+    if(i <= PI_ALERT) { return "message store"; }
+    return i == PI_CLEAR ? "" : "set in the CPS";
+}
+static const um_scr_t k_pagerinfo = { "PAGER INFO", pi_count, pi_item, pi_select, NULL, NULL, pi_help };
+
+/* message list: newest first, then "Delete all" and "Receiver info" */
+static int pg_count(void) { return pager_count() + 2; }
+static void pg_item(int i, char *l, char *v)
+{
+    int n = pager_count();
+    if(i == n) { fmt_s(l, n ? "Delete all" : "(no pages)"); return; }
+    if(i == n + 1) { fmt_s(l, "Receiver info"); return; }
+    const pager_msg_t *m = pager_at(i);
+    char lb[16];
+    char *p = fmt_s(l, (m->flags & PG_UNREAD) ? "*" : " ");
+    p = fmt_s(p, pager_label(m, lb));
+    *p++ = ' ';
+    copy_name(p, m->len ? m->text : "(tone)", 24);
+    if(m->t) { ui_fmt_time(v, m->t, false); }
+}
+static const char *pg_help(int i)
+{
+    static char t[32];
+    const pager_msg_t *m = pager_at(i);
+    if(!m) { return pager_count() ? "* = mark all read" : "POCSAG on wide FM channels"; }
+    char *p = fmt_s(t, pg_type(m->type)); p = fmt_s(p, " F"); p = fmt_u(p, m->func, 1); *p++ = ' ';
+    p = fmt_u(p, m->rate, 1);
+    if(m->flags & (PG_BAD | PG_NOEND | PG_CUT)) { fmt_s(p, (m->flags & PG_BAD) ? " ERR" : (m->flags & PG_CUT) ? " CUT" : " NOEND"); }
+    return t;
+}
+static void pg_select(int i)
+{
+    int n = pager_count();
+    if(i == n) { if(n) { pager_clear(); ui_popup("DELETED", "all pages", C_ORANGE); } return; }
+    if(i == n + 1) { push(&k_pagerinfo, 0); return; }
+    s_pv = i; s_pv_kept = pager_stats()->kept; s_pv_top = 0;
+    push(&k_pagerview, 0);
+}
+static bool pg_key(int i, int k)
+{
+    (void)i;
+    if(k == KEY_STAR) { pager_read_all(); return true; }
+    return false;
+}
+static const um_scr_t k_pager = { "PAGER", pg_count, pg_item, pg_select, pg_key, NULL, pg_help };
+
 /* ------------------------------------------------------------------ root */
 enum { R_ZONE, R_CHANNELS, R_CONTACTS, R_DIAL, R_CALLLOG, R_SMS, R_SCAN, R_MONITOR, R_SETTINGS, R_MODE, R_CHSET,
-       R_STEP, R_RXPOL, R_DEEMPH, R_TONE, R_SIG, R_EXTRAS, R_GPS, R_INFO, R_SAVE, R_HEARD, R_N };
+       R_STEP, R_RXPOL, R_DEEMPH, R_TONE, R_SIG, R_PAGER, R_EXTRAS, R_GPS, R_INFO, R_SAVE, R_HEARD, R_N };
 static const char *const k_root[R_N] = { "Zone", "Channels", "Contacts", "Manual dial", "Call log", "SMS", "Scan",
                                          "Monitor", "Settings", "Mode", "Channel settings", "Step", "RX polarity",
-                                         "De-emphasis comp", "Test tone", "Signalling", "Radio extras", "GPS / APRS", "Info",
+                                         "De-emphasis comp", "Test tone", "Signalling", "Pager", "Radio extras", "GPS / APRS", "Info",
                                          "Save now", "APRS heard" };   /* tests count the last rows from the end */
 
 static void rt_item(int i, char *l, char *v)
@@ -851,6 +996,10 @@ static void rt_item(int i, char *l, char *v)
     case R_GPS: fmt_s(v, gps_fix()->valid ? "fix" : gps_present() ? "no fix" : ""); break;
     case R_HEARD: fmt_u(v, (uint32_t)aprs_heard_count(), 1); break;
     case R_SIG: if(sig_heard_count()) { fmt_s(fmt_u(v, (uint32_t)sig_heard_count(), 1), " heard"); } break;
+    case R_PAGER:
+        if(pager_unread()) { fmt_s(fmt_u(v, (uint32_t)pager_unread(), 1), " new"); }
+        else if(pager_count()) { fmt_u(v, (uint32_t)pager_count(), 1); }
+        break;
     default: break;
     }
 }
@@ -878,6 +1027,7 @@ static void rt_select(int i)
     case R_DEEMPH: g_radio.deemph_us = g_radio.deemph_us ? 0 : 750; radio_apply(); break;
     case R_TONE: voice_set_test_tone(voice_test_tone() ? 0 : 440); break;
     case R_SIG: push(&k_sig, 0); break;
+    case R_PAGER: push(&k_pager, 0); break;
     case R_GPS: push(&k_gps, 0); break;
     case R_HEARD:
         if(!aprs_heard_count()) { ui_popup("APRS HEARD", "none (FM channel)", C_ORANGE); break; }
@@ -892,6 +1042,7 @@ static const char *rt_help(int i)
     switch(i) {
     case R_DIAL: return "TX target of this channel";
     case R_SMS: return "DMR text messages";
+    case R_PAGER: return "POCSAG pages received";
     case R_SETTINGS: return rset_in_codeplug() ? "saved to the codeplug" : "saved in the radio";
     case R_MODE: case R_CHSET: return "this channel";
     default: return NULL;

@@ -27,7 +27,7 @@ radio_t g_radio;
 /* TX frequency in effect: talkaround = the RX frequency (simplex on a repeater channel) */
 uint32_t radio_tx_hz(const channel_t *c)
 {
-    if(!c->tx_hz) { return 0; }
+    if(!c->tx_hz || c->pager) { return 0; }        /* pager channels are RX only */
     return c->talkaround ? c->rx_hz : c->tx_hz;
 }
 
@@ -275,6 +275,7 @@ void radio_apply(void)
     dspb_set_opts(g_radio.rx_invert, g_radio.deemph_us);
     dac_set_power(radio_tx_power());
     dspb_fm_rx(c->mode == CFW_MODE_FM);
+    dspb_pocsag(c->mode == CFW_MODE_FM && c->wide);  /* POCSAG receiver on every wide FM channel (app/pocsag_rx.c) */
     g_radio.mode_ok = modem_set_mode(c->mode, &cfg);
     stockfx_channel();
     perf_add(&g_perf.apply_last_us, &g_perf.apply_max_us, &g_perf.apply_n, hal_micros() - t0);
@@ -466,6 +467,7 @@ volatile char g_dbg_my_call[9];
  * not saved: g_dbg_talkaround 1 on / 2 off, g_dbg_cc DMR colour code, g_dbg_nac P25 NAC (0xF7E accept any),
  * g_dbg_ran NXDN RAN (0 any), g_dbg_dgid YSF DG-ID (0 any) */
 volatile uint16_t g_dbg_talkaround, g_dbg_cc, g_dbg_nac, g_dbg_ran, g_dbg_dgid;
+volatile uint16_t g_dbg_pager;                  /* FM pager channel option: 1 on, 2 off (tools/pocsag_test.py) */
 
 void radio_tick(void)
 {
@@ -486,13 +488,14 @@ void radio_tick(void)
         radio_update_alias();
         radio_commit(false);
     }
-    if(g_dbg_talkaround | g_dbg_cc | g_dbg_nac | g_dbg_ran | g_dbg_dgid) {
+    if(g_dbg_talkaround | g_dbg_cc | g_dbg_nac | g_dbg_ran | g_dbg_dgid | g_dbg_pager) {
         channel_t *c = radio_edit();
         if(g_dbg_talkaround) { c->talkaround = g_dbg_talkaround == 1; g_dbg_talkaround = 0; }
         if(g_dbg_cc)   { c->color_code = (uint8_t)(g_dbg_cc - 1); g_dbg_cc = 0; }
         if(g_dbg_nac)  { c->nac = (uint16_t)(g_dbg_nac - 1); g_dbg_nac = 0; }
         if(g_dbg_ran)  { c->ran = (uint8_t)(g_dbg_ran - 1); g_dbg_ran = 0; }
         if(g_dbg_dgid) { c->dgid = (uint8_t)(g_dbg_dgid - 1); g_dbg_dgid = 0; }
+        if(g_dbg_pager) { c->pager = g_dbg_pager == 1; g_dbg_pager = 0; channel_mode_defaults(c); }
         radio_apply();
     }
     static uint8_t n;
@@ -527,7 +530,7 @@ void radio_tick(void)
             else if(++sql_n > 2) { sql_n = 0; open = false; }
         }
         g_radio.sq_open = open;
-        g_dspb_fm_mute = !open || (!g_radio.monitor && lvl && !stockfx_tone_ok());
+        g_dspb_fm_mute = !open || (!g_radio.monitor && lvl && !stockfx_tone_ok()) || radio_current()->pager;  /* pager: muted */
         static bool spk_muted;                     /* speaker follows squelch / tone squelch (FM audio comes from the RF chip) */
         bool sm = radio_current()->mode == CFW_MODE_FM && g_dspb_fm_mute && bcast_band() == BC_OFF && !spk_ps_sleeping();
         if(sm || spk_muted) {                      /* re-applied while muted: every retune routes the RF audio again */

@@ -30,6 +30,7 @@
 #include "calllog.h"
 #include "gps.h"
 #include "sig.h"
+#include "pager.h"
 
 #ifndef VERSION
 #define VERSION "?"                     /* Makefile: CFW_VER */
@@ -425,7 +426,7 @@ static void draw_status_bar(void)
     const channel_t *c = radio_current();
     gfx_rect(0, 0, LCD_W, 11, C_BLUE);
     /* mode badge: coloured by what the mode can do right now */
-    const char *mn = modem_mode_name(c->mode);
+    const char *mn = (c->pager && c->mode == CFW_MODE_FM) ? "PAGER" : modem_mode_name(c->mode);
     int w = gfx_text_width(mn, 1) + 4;
     uint16_t bc = avail_badge(mode_avail(c->mode));
     gfx_rect(0, 0, w, 11, bc);
@@ -435,6 +436,7 @@ static void draw_status_bar(void)
     if(scan_active()) { x = gfx_text(x, 2, scan_holding() ? "SCN" : "SCAN", C_YELLOW, C_BLUE, 1) + 3; }
     else if(g_radio.monitor) { x = gfx_text(x, 2, "MON", C_GREEN, C_BLUE, 1) + 3; }
     if(sms_unread()) { gfx_rect(x, 3, 9, 6, C_HDR_TXT); gfx_frame(x, 3, 9, 6, C_BLUE); x += 12; }
+    if(pager_unread()) { x = gfx_text(x, 2, "PG", C_HDR_TXT, C_BLUE, 1) + 3; }       /* unread pages */
     if(!s_locked && !scan_active() && !g_radio.monitor && !bb_ready() && x < LCD_W - 70) { x = gfx_text(x, 2, "BB", C_GREY, C_BLUE, 1); }
     if(rset_get(RS_TIMEDISP) && rtc_now() && LCD_W >= 160) {
         char t[8];
@@ -641,7 +643,22 @@ static void draw_main(void)
 
     /* mode status area */
     gfx_rect(0, 75, LCD_W, 1, C_DGREY);
-    if(c->mode == CFW_MODE_FM) {
+    if(c->mode == CFW_MODE_FM && c->pager) {          /* pager channel: newest page, counts */
+        gfx_text(4, 81, "POCSAG pager", C_GREEN, C_BLACK, 1);
+        const pager_msg_t *m = pager_at(0);
+        if(m) {
+            char t2[40], lb[16], *q = fmt_s(t2, pager_label(m, lb));
+            q = fmt_s(q, ": ");
+            fmt_s(q, m->len ? m->text : "(tone)");
+            t2[(LCD_W - 8) / 6] = 0;
+            gfx_text(4, 90, t2, (m->flags & PG_UNREAD) ? C_YELLOW : C_WHITE, C_BLACK, 1);
+            q = fmt_s(fmt_u(t2, (uint32_t)pager_count(), 1), " msgs");
+            if(pager_unread()) { fmt_s(fmt_u(fmt_s(q, ", "), (uint32_t)pager_unread(), 1), " new"); }
+            gfx_text(4, 99, t2, C_GREY, C_BLACK, 1);
+        } else {
+            gfx_text(4, 90, "no pages yet", C_GREY, C_BLACK, 1);
+        }
+    } else if(c->mode == CFW_MODE_FM) {
         gfx_text(4, 81, "Analog FM", C_GREEN, C_BLACK, 1);
         const voice_meter_t *vm = voice_meter();
         if(g_radio.tx && voice_test_tone()) {
@@ -835,6 +852,7 @@ void ui_init(void)
     s_screen = SCR_BOOT;
     s_last_key = hal_millis();
     s_boot_until = hal_millis() + 1500;
+    pager_init();                                  /* POCSAG messages -> pager store (app/pager.c) */
 }
 
 static void entry_commit(void)
@@ -1091,6 +1109,22 @@ void ui_draw(void)
             const char *l1, *l2;
             uint8_t q = sig_note(&l1, &l2);
             if(q != s_sig_seq) { s_sig_seq = q; popup(l1, l2, C_CYAN); }
+            static uint8_t s_pg_seq;                        /* page for a listed RIC with alert on (app/pager.c) */
+            const pager_msg_t *pm;
+            uint8_t pq = pager_note(&pm);
+            if(pq != s_pg_seq) {
+                s_pg_seq = pq;
+                if(pm) {
+                    char b[40], lb[16];                     /* "PAGE" / "name: text" cut to the popup width */
+                    fmt_s(fmt_s(fmt_s(b, pager_label(pm, lb)), ": "), pm->len ? pm->text : "tone only");
+                    b[LCD_W >= 160 ? (LCD_W - 20) / 6 : 27] = 0;      /* narrow panel: popup splits it in two lines */
+                    popup("PAGE", b, C_CYAN);
+                    const pager_ric_t *e = pager_find(pm->ric);
+                    sig_alert(e && e->alert ? e->alert : 1);
+                    s_last_key = now;                       /* backlight on, its timer restarts */
+                    if(s_bl_off) { s_bl_off = false; backlight_set((uint8_t)(rset_get(RS_BKL) + 1u)); }
+                }
+            }
         }
     }
     if(s_entry_n && hal_millis() - s_entry_t > (g_radio.vfo ? 5000u : 2500u)) {

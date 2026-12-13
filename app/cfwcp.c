@@ -16,6 +16,12 @@
 #include "radio.h"
 #include "voice.h"
 #include "stockcp.h"
+#if defined(__has_include)
+#if __has_include("pager.h")             /* app/pager.c (pager UI): until it is in the tree the pager settings are parsed only */
+#include "pager.h"
+#define CFWCP_HAVE_PAGER 1
+#endif
+#endif
 
 static int8_t s_state = -1;              /* -1 not checked, 0 invalid, 1 valid */
 static const cp_settings_t *s_set;
@@ -206,6 +212,7 @@ bool cfwcp_channel(int i, channel_t *c)
         c->talkaround = x->flags & 1u;                         /* TX on the RX frequency, direct-mode framing */
         c->wiresx = (x->flags >> 1) & 1u;
         c->dmr_tdma = (x->flags >> 2) & 1u;                    /* DMR: TDMA direct (dual capacity) simplex */
+        c->pager = (x->flags >> 3) & 1u;                       /* FM pager channel (POCSAG, docs/POCSAG.md) */
         c->vocoder = x->vocoder;
         c->key = x->key;
         c->nxdn96 = x->nxdn_rate == 1;
@@ -226,6 +233,37 @@ const cp_m17_t *cfwcp_m17(void)
     uint32_t n = 0;
     const cp_m17_t *m = cfwcp_section(CP_SEC_M17, sizeof(cp_m17_t), &n);
     return m && n ? m : NULL;
+}
+
+const cp_pager_t *cfwcp_pager(void)
+{
+    uint32_t n = 0;
+    const cp_pager_t *p = cfwcp_section(CP_SEC_PAGER, sizeof(cp_pager_t), &n);
+    return (p && n && p->version == CP_PAGER_VERSION) ? p : NULL;
+}
+
+void cfwcp_apply_pager(void)
+{
+#ifdef CFWCP_HAVE_PAGER
+    pager_cfg_t cfg;
+    memset(&cfg, 0, sizeof cfg);                               /* defaults: show all, polarity auto, no RICs */
+    const cp_pager_t *p = cfwcp_valid() ? cfwcp_pager() : NULL;
+    if(p) {
+        cfg.show = p->show <= 1u ? p->show : 0u;
+        cfg.polarity = p->polarity <= 2u ? p->polarity : 0u;
+        unsigned n = p->nric;
+        if(n > CP_PAGER_MAX_RICS) { n = CP_PAGER_MAX_RICS; }
+        if(n > sizeof cfg.ric / sizeof cfg.ric[0]) { n = sizeof cfg.ric / sizeof cfg.ric[0]; }
+        for(unsigned k = 0; k < n; k++) {
+            cfg.ric[k].ric = p->ric[k].ric & 0x1FFFFFu;
+            cfg.ric[k].func_mask = p->ric[k].func_mask & 0x0Fu;
+            cfg.ric[k].alert = p->ric[k].alert <= 5u ? p->ric[k].alert : 1u;   /* 1..5 = alert tone pattern */
+            memcpy(cfg.ric[k].name, p->ric[k].name, sizeof cfg.ric[k].name < 12u ? sizeof cfg.ric[k].name : 12u);
+        }
+        cfg.nric = (uint8_t)n;
+    }
+    pager_cfg_set(&cfg);
+#endif
 }
 
 const cp_chext_t *cfwcp_chext(int ch)
@@ -557,6 +595,7 @@ int cfwcp_bandplans(int ts, const cp_bandplan_t **out, int max)
 
 void cfwcp_apply_radio(void)
 {
+    cfwcp_apply_pager();                                       /* section 19 or defaults (also without a codeplug) */
     const cp_settings_t *s = cfwcp_settings();
     if(!s) { return; }
     if(s->dmr_id) { g_radio.my_id = s->dmr_id; }

@@ -144,7 +144,7 @@ $(BUILD)/hal/voice.o: CFLAGS += -fbuiltin -fno-math-errno -fsingle-precision-con
 HOT_CFLAGS ?= -O2
 HOT_OBJS := dsp/dsp_demod.o dsp/dsp_mod.o gfx/gfx.o hal/dsp_backend.o voc/tonemeter.o voc/voc_sine.o \
            voc/imbe/imbe_dec.o voc/imbe/imbe_enc.o voc/codec2/c2_fft.o \
-           voc/codec2/upstream/nlp.o voc/codec2/upstream/lsp.o
+           voc/codec2/upstream/nlp.o voc/codec2/upstream/lsp.o app/pocsag_rx.o
 $(addprefix $(BUILD)/,$(HOT_OBJS)): CFLAGS += $(HOT_CFLAGS)
 DEPS := $(OBJS:.o=.d)
 
@@ -191,6 +191,7 @@ test-libs:
 	python3 $(LIBDIR)/tools/stockcp_host_test.py
 	python3 $(LIBDIR)/tools/ta_host_test.py
 	$(LIBDIR)/tools/nxdn_trunk_test.sh
+	python3 $(LIBDIR)/tools/pocsag_host_test.py
 
 -include $(DEPS)
 .PHONY: all clean emu gdb test-libs

@@ -43,6 +43,7 @@ typedef struct {
     bool       scan_skip;
     /* where it came from */
     uint8_t    src;          /* CH_SRC_* */
+    bool       pager;        /* FM pager channel (POCSAG): RX only, wide, audio muted, squelch ignored (docs/POCSAG.md) */
     uint16_t   cp_slot;      /* codeplug slot number (bank * 128 + index) */
     uint16_t   cp_contact;   /* codeplug DMR contact index (talkgroup table not decoded yet) */
 } channel_t;
@@ -59,6 +60,7 @@ static inline uint8_t ch_m17_can(const channel_t *c) { return c->ran > 16 ? 16 :
 /* persisted in the settings record (radio.c persist_t: VFO + overrides): keep the layout, new fields go into padding */
 _Static_assert(sizeof(channel_t) == 104, "channel_t layout is saved in the settings record");
 _Static_assert(offsetof(channel_t, rpt1) == offsetof(channel_t, ur) + 9, "M17 destination spans ur + rpt1[0]");
+_Static_assert(offsetof(channel_t, pager) == 99, "pager sits in the padding byte after src (layout unchanged)");
 
 enum { CH_SRC_BUILTIN = 0, CH_SRC_CODEPLUG = 1 };
 

@@ -668,6 +668,20 @@ ELF decodes 9 forced / 11 gated and the old one 12 / 13, so this is start-phase 
 `make -C dsp test` stops at linking `capdecode` (undefined `gps_fix` / `gps_present`: `proto_m17` uses them,
 `host_stubs` lacks them). This happens without these changes too, and the tables are written before that step.
 
+## POCSAG receiver (2026-12-12)
+
+`app/pocsag_rx.c` (docs/POCSAG.md) runs on every wide FM channel, so its cost counts on the FM RX budget (< 2 %).
+First cut 2.9 %; now 1.50 % idle / 1.58 % with a page (D890), 1.51 / 1.57 % (D168), emulator, `g_dspb_pocsag_off`
+toggled on one run. What brought it down:
+
+* -O2: `pocsag_rx.o` in HOT_OBJS (both Makefiles); D168: `pocsag_rx_block` + `ch_block` in `ld/hot_d168.ld`.
+* 512 and 1200 bit/s demodulate at 8 kHz (pairs of 16 kHz samples summed): half the work, still 6.7+ samples/bit.
+* 64-sample blocks, channel state in locals for the block (one load/store per block, not per sample).
+* No own decimator: the 16 kHz samples are the two halves of the existing FM 6:1 accumulator in `fm_rx_poll`.
+* Integer DPLL phase (32-bit wrap), boxcar matched filter as a running sum; no soft-double (`ch_reset` uses u64).
+Full `gate_test.py` on the POCSAG ELFs (8 levels, late -108 / -116, 4 seeds): D890 PASS; D168 identical cell for cell
+to the pre-POCSAG run (same DMR -112 dBm start-phase FAIL, 11 / 9, see "DMR first-sync acquisition").
+
 ## Not done / ideas left
 
 * LCD writes by DMA: the 8080 bus is bit-banged on GPIO pins shared with the keypad rows (PE7-PE14), and there is no

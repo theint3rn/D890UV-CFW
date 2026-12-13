@@ -11,7 +11,7 @@ Cell: median over 0.25 s blocks of the recovered tone Hz / SINAD dB (60+ = numer
 | NXDN48 | TG91 < 28729 RAN1 | 439.9 Hz / 60+ dB / 100 % / 144 of 144 (0) | 439.9 Hz / 60+ dB / 100 % / 144 of 144 (0) | 439.9 Hz / 60+ dB / 100 % / 144 of 144 (0) | 439.9 Hz / 60+ dB / 55 % / 144 of 144 (0) |
 | DSTAR | N0CALL/CFW > CQCQCQ | 439.9 Hz / 60+ dB / 100 % / 139 of 139 (0) | 439.9 Hz / 60+ dB / 100 % / 139 of 139 (0) | 439.9 Hz / 60+ dB / 100 % / 139 of 139 (0) | 446.9 Hz / 14 dB / 37 % / 139 of 139 (0) |
 | YSF | N0CALL > ALL | 439.9 Hz / 60+ dB / 100 % / 145 of 145 (0) | 439.9 Hz / 60+ dB / 100 % / 145 of 145 (0) | 439.9 Hz / 60+ dB / 100 % / 145 of 145 (0) | 468.1 Hz / -41 dB / 22 % / 145 of 145 (0) |
-| M17 | N0CALL > ALL | 0.0 Hz / 0 dB / 0 % / 144 of 144 (144) | 0.0 Hz / 0 dB / 0 % / 144 of 144 (144) | 0.0 Hz / 0 dB / 0 % / 144 of 144 (144) | 0.0 Hz / 0 dB / 0 % / 0 of 144 (0) |
+| M17 | N0CALL > ALL | 408.3 Hz / -35 dB / 0 % / 144 of 144 (144) | 0.0 Hz / 0 dB / 0 % / 144 of 144 (144) | 0.0 Hz / 0 dB / 0 % / 144 of 144 (144) | 0.0 Hz / 0 dB / 0 % / 134 of 144 (134) |
 
 ### Modulators (cfw/dsp/dsp_mod.c): random symbols -> modulator -> channel -> cfw demodulator
 

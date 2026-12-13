@@ -26,3 +26,7 @@ bool sct_ext_available(void) { return false; }
 uint8_t stockdlg_alias_format(void) { return 0; }
 bool dmr_tx_emergency(void) { return false; }
 void dmr_rx_emergency(uint32_t src, uint32_t dst) { (void)src; (void)dst; }
+/* GPS (app/gps.c, USART2 NMEA) is not linked on the host: no receiver, so M17 GNSS META (proto_m17.c) sends none */
+#include "gps.h"
+bool gps_present(void) { return false; }
+const gps_fix_t *gps_fix(void) { static gps_fix_t f; return &f; }

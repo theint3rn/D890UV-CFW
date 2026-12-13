@@ -336,11 +336,30 @@ static float s_fm_dc, s_fm_acc, s_fm_ph, s_fm_ct_ph;
 static uint8_t s_fm_n;
 static uint16_t s_fm_tone, s_fm_ctcss;
 
+static bool s_pg_on;                     /* POCSAG tap on (wide FM channel) */
+volatile bool g_dspb_pocsag_off;         /* test switch (CPU cost measurement): POCSAG tap off */
+static float s_pg_half;                  /* s_fm_acc after the first 3 of the 6 samples */
+static float s_pg_buf[64];
+static uint8_t s_pg_nb;
+
 void dspb_fm_rx(bool on)
 {
     s_fm_rx = on;
     s_fm_rd = adc_write_frame();
     s_fm_acc = 0; s_fm_n = 0;
+    s_pg_half = 0; s_pg_nb = 0;
+}
+
+/* POCSAG tap (app/pocsag_rx.c): its own 16 kHz stream, 3:1 average of the 48 kHz discriminator samples in Hz, not
+ * clipped and without the 8 kHz path's 6:1 average (too slow for 2400 bit/s) or DC removal (the receiver tracks its
+ * levels). Squelch and carrier gate do not apply (the digital-mode gate is not in the FM path). Weak default = none. */
+__attribute__((weak)) void pocsag_rx_block(const float *hz, unsigned n) { (void)hz; (void)n; }
+__attribute__((weak)) void pocsag_rx_reset(void) {}
+void dspb_pocsag(bool on)
+{
+    if(on && !s_pg_on) { pocsag_rx_reset(); }
+    s_pg_on = on;
+    s_pg_nb = 0;
 }
 
 /* analog FM audio tap (8 kHz, every sample, squelch ignored): app/aprs_rx.c AFSK receiver; weak default = none */
@@ -360,7 +379,13 @@ static void fm_rx_poll(void)
         float v = (float)ring[ADC_FRAME_CH * s_fm_rd] - 2048.0f;
         if(++s_fm_rd == ADC_RING_FRAMES) { s_fm_rd = 0; }     /* (was a modulo per 48 kHz sample) */
         s_fm_acc += v;
-        if(++s_fm_n < 6) { continue; }
+        uint8_t n6 = ++s_fm_n;
+        if((n6 == 3 || n6 == 6) && s_pg_on && !g_dspb_pocsag_off) {   /* POCSAG: halves of the 6-sample sum, 16 kHz */
+            s_pg_buf[s_pg_nb++] = (s_fm_acc - s_pg_half) * (4.0f / 3.0f);   /* 4 Hz per count, 3-sample mean */
+            s_pg_half = n6 == 3 ? s_fm_acc : 0.0f;
+            if(s_pg_nb == sizeof s_pg_buf / sizeof s_pg_buf[0]) { pocsag_rx_block(s_pg_buf, s_pg_nb); s_pg_nb = 0; }
+        }
+        if(n6 < 6) { continue; }
         float x = s_fm_acc / 6.0f;
         s_fm_acc = 0; s_fm_n = 0;
         s_fm_dc += 0.002f * (x - s_fm_dc);
@@ -376,6 +401,7 @@ static void fm_rx_poll(void)
         }
     }
     if(np && lvl / (float)np > 1e5f && !g_dspb_fm_mute) { voice_rx_pcm(pcm, np); }
+    if(s_pg_nb) { pocsag_rx_block(s_pg_buf, s_pg_nb); s_pg_nb = 0; }
 }
 
 static float (*s_fm_src)(void);

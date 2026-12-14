@@ -201,6 +201,7 @@ static void build_fields(void)
     case CFW_MODE_FM:
         add_field("Bandwidth", F_CHOICE, 0, 1, k_bw, &c->wide, 1, false);
         add_field("CTCSS", F_CTCSS, 0, 0, NULL, &c->ctcss_dhz, 2, false);
+        add_field("Pager", F_CHOICE, 0, 1, k_onoff, &c->pager, 1, false);     /* POCSAG: RX only, 25k, muted */
         break;
     case CFW_MODE_DMR:
         add_field("Color code", F_NUM, 0, 15, NULL, &c->color_code, 1, false);
@@ -305,6 +306,14 @@ static void field_text(const field_t *f, char *t)
 static void field_changed(const field_t *f)
 {
     if(f->global) { radio_commit(false); return; }
+    channel_t *c = radio_edit();
+    if(f->ptr == &c->pager || f->ptr == &c->wide) {    /* pager channel: always 25 kHz (as the CPS sets it) */
+        if(c->pager) { c->wide = true; }
+        if(f->ptr == &c->pager) {
+            if(!g_radio.vfo) { rset_set_channel_pager(g_radio.channel, c->pager); }   /* journal: CPS reads it back */
+            popup(c->pager ? "PAGER ON" : "PAGER OFF", c->pager ? "RX only, muted" : "normal FM", C_CYAN);
+        }
+    }
     radio_commit(true);
 }
 

@@ -21,6 +21,7 @@
 #include "battdisp.h"
 #include "bcast.h"
 #include "board.h"
+#include "pager.h"
 
 radio_t g_radio;
 
@@ -61,9 +62,15 @@ typedef struct {
     channel_t vfo_ch;
     ch_override_t ovr[CH_MAX_OVERRIDES];
 } persist_t;
+/* After the n_ovr overrides the record may carry the pager settings edited in the radio, when the codeplug journal
+ * did not take them (HW=1, no / old codeplug): u32 PERSIST_PAGER_MAGIC, then the section 19 record cut after the
+ * nric RICs used. Older records end after the overrides = none. */
+#define PERSIST_PAGER_MAGIC 0x52475050u          /* "PPGR" */
+#define PERSIST_PAGER_HDR   ((uint32_t)offsetof(cp_pager_t, ric))
 _Static_assert(sizeof(persist_t) <= SETTINGS_MAX, "persisted state too big for one settings record");
 
-static persist_t s_p;      /* static: too big for the stack */
+static union { persist_t p; uint8_t b[SETTINGS_MAX]; } s_pu;   /* static: too big for the stack */
+#define s_p s_pu.p
 
 void radio_init(void)
 {
@@ -94,6 +101,16 @@ void radio_init(void)
         g_radio.rx_invert = s_p.rx_invert & 1;
         g_radio.deemph_us = s_p.deemph_us <= 2000 ? s_p.deemph_us : 0;
         if(freq_in_band(s_p.vfo_ch.rx_hz) && s_p.vfo_ch.mode < CFW_MODE_COUNT) { g_radio.vfo_ch = s_p.vfo_ch; }
+        uint32_t pp = (uint32_t)(offsetof(persist_t, ovr) + sizeof s_p.ovr[0] * (s_p.n_ovr <= CH_MAX_OVERRIDES ? s_p.n_ovr : 0u));
+        uint32_t mg;
+        if(n >= pp + 4u + PERSIST_PAGER_HDR && (memcpy(&mg, &s_pu.b[pp], 4), mg == PERSIST_PAGER_MAGIC)) {
+            cp_pager_t *rec = pager_rec_buf();          /* saved only when the journal did not take it */
+            uint32_t k = n - pp - 4u;
+            memset(rec, 0, sizeof *rec);
+            memcpy(rec, &s_pu.b[pp + 4u], k < sizeof *rec ? k : sizeof *rec);
+            if(rec->nric > (k - PERSIST_PAGER_HDR) / sizeof rec->ric[0]) { rec->nric = (uint8_t)((k - PERSIST_PAGER_HDR) / sizeof rec->ric[0]); }
+            pager_from_record(rec, true);
+        }
     }
     int sz, sc;                                  /* stock Default Startup Channel (Optional Settings Power-on) */
     if(stockopt_start_channel(&sz, &sc)) {
@@ -143,7 +160,18 @@ void radio_save(void)
     int n = channels_overrides(&ovr);
     s_p.n_ovr = (uint8_t)n;
     memcpy(s_p.ovr, ovr, sizeof ovr[0] * (size_t)n);
-    settings_save(PERSIST_VERSION, &s_p, (uint32_t)(offsetof(persist_t, ovr) + sizeof ovr[0] * (size_t)n));
+    uint32_t len = (uint32_t)(offsetof(persist_t, ovr) + sizeof ovr[0] * (size_t)n);
+    if(pager_edited() && (!rset_in_codeplug() || pager_dirty())) {   /* pager edits the journal did not take */
+        cp_pager_t *rec = pager_rec_buf();
+        pager_to_record(rec);
+        uint32_t m = PERSIST_PAGER_MAGIC, k = PERSIST_PAGER_HDR + sizeof rec->ric[0] * rec->nric;
+        if(len + 4u + k <= SETTINGS_MAX) {            /* else lost at power off (16 overrides + many RICs) */
+            memcpy(&s_pu.b[len], &m, 4);
+            memcpy(&s_pu.b[len + 4u], rec, k);
+            len += 4u + k;
+        }
+    }
+    settings_save(PERSIST_VERSION, &s_p, len);
 }
 
 const channel_t *radio_current(void) { return g_radio.vfo ? &g_radio.vfo_ch : &g_radio.mem; }
@@ -531,6 +559,8 @@ void radio_tick(void)
         }
         g_radio.sq_open = open;
         g_dspb_fm_mute = !open || (!g_radio.monitor && lvl && !stockfx_tone_ok()) || radio_current()->pager;  /* pager: muted */
+        /* nothing to decode: the FM audio taps only keep a history (hal/dsp_backend.h); pager channels always run */
+        g_dspb_fm_quiet = !open && !g_radio.carrier && !radio_current()->pager;
         static bool spk_muted;                     /* speaker follows squelch / tone squelch (FM audio comes from the RF chip) */
         bool sm = radio_current()->mode == CFW_MODE_FM && g_dspb_fm_mute && bcast_band() == BC_OFF && !spk_ps_sleeping();
         if(sm || spk_muted) {                      /* re-applied while muted: every retune routes the RF audio again */

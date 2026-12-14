@@ -5,7 +5,8 @@ M17 voice codec, run on the MCU (the SCT3288 cannot do Codec 2). Upstream **Code
 
 ## What is brought in
 
-Only what the 3200 and 1600 modes need, unmodified except the FFT wrapper (below):
+Only what the 3200 and 1600 modes need, unmodified except the FFT wrapper and the marked `CFW_C2_FAST` decoder
+branches (below):
 
 | Path | Content | License |
 |---|---|---|
@@ -17,6 +18,7 @@ Only what the 3200 and 1600 modes need, unmodified except the FFT wrapper (below
 | `COPYING` | upstream license text | |
 | `c2_port.h c2_alloc.[ch] c2_stubs.c voc_codec2.[ch]` | cfw glue: port header, pool allocator, link stubs, wrapper | own code, GPL-3.0 |
 | `c2_fft.[ch]`, `gen/c2_fft_tw.h`, `tools/gen_c2_twiddle.py` | the FFT used instead of kiss_fft (below) + its twiddle table and generator | own code, GPL-3.0 |
+| `c2_fastmath.h` | polynomial pow / sincos / atan2 for the decoder (`CFW_C2_FAST`, below) | own code, GPL-3.0 |
 
 Upstream files are compiled as they are, except `upstream/codec2_fft.[ch]` (the FFT wrapper): with `-DCFW_C2_FFT`
 it calls `c2_fft.c` instead of kiss_fft. Every change there is an `#if defined(USE_KISS_FFT) && defined(CFW_C2_FFT)`
@@ -24,6 +26,17 @@ branch marked `CFW_C2_FFT`; without the define the file behaves as upstream. `c2
 a fixed pool, compiles out `printf/fprintf/fopen/fwrite`, turns `abort/exit` into a trap, sets `NDEBUG` and
 `__EMBEDDED__`. Built with `-DCODEC2_MODE_EN_DEFAULT=0 -DCODEC2_MODE_3200_EN=1 -DCODEC2_MODE_1600_EN=1`; the other
 modes' symbols that upstream still references come from `c2_stubs.c` (empty codebooks, never called).
+**Decoder speed-ups (`-DCFW_C2_FAST`, 2026-12-13).** Marked `#if defined(CFW_C2_FAST)` branches in
+`upstream/quantise.c`, `phase.c` and `sine.c` (without the define: upstream code): `lpc_post_filter()` raises
+Rw^(2 beta) with `c2_powf_pos()` instead of `powf` (newlib powf: ~250 instructions, 6 % of the CPU on M17 RX);
+`aks_to_M2()` / `lpc_post_filter()` get their 512-point spectra of the 11 LPC coefficients from `c2fftr_lpc()`
+(c2_fft.c: even / odd Horner per pair of bins, ~8 k instructions instead of a zero-padded 26 k FFT, no 512-float
+zeroing); `phase_synth_zero_order()` and `synthesise()` use `c2_sincosf()` / `c2_atan2f()` per harmonic. Errors: pow
+~1e-6 relative, sin / cos / atan2 <= 3e-7 absolute (`tests/test_c2_fastmath.c`), c2fftr_lpc ~1.3e-7 relative
+(`tests/test_c2_fft.c`); Codec 2 vectors 3200: decoder SNR 59.1 dB, max error 19 LSB (limits 50 dB / 32 LSB), 1600:
+69.8 dB / 1 LSB; encoder bits unchanged (100 %). M17 RX with a call (emulator, both radios): 41.5 % -> 27.4 % with the
+M17 Viterbi and demodulator changes (docs/OPTIMIZE.md 2026-12-13).
+
 LGPL-2.1 inside the GPL-3.0 cfw tree: allowed (LGPL code may be combined with GPL code); the notice and the
 source of every Codec 2 file stay in this folder, and the codebook generator + tables are included so the generated
 files can be rebuilt.
@@ -32,11 +45,11 @@ files can be rebuilt.
 
 | | D890UV (Cortex-M33, 120 MHz) | D168UV (Cortex-M4F, 120 MHz) |
 |---|---|---|
-| Code + tables (bench ELF, all of Codec 2 + wrapper) | ~31 KB | ~31.5 KB |
+| Code + tables (bench ELF, all of Codec 2 + wrapper) | ~34 KB (~31 KB before CFW_C2_FAST) | ~34 KB (~31.5 KB) |
 | RAM pool (one instance, both directions) | 11.2 KB (12 KB pool; 30.7 KB with kiss_fft) | 11.2 KB (11 KB pool) |
 | 3200 encode, per 20 ms frame | 337 k instructions = 14.0–21.1 % CPU (CPI 1.0–1.5); kiss_fft: 451 k | 338 k = 14.1–21.1 %; kiss_fft: 453 k |
-| 3200 decode, per 20 ms frame | 373 k = 15.5–23.3 %; kiss_fft: 377 k | 373 k = 15.5–23.3 %; kiss_fft: 379 k |
-| 1600 encode / decode, per 40 ms frame | 660 k / 744 k; kiss_fft: 889 k / 752 k | 662 k / 745 k; kiss_fft: 892 k / 756 k |
+| 3200 decode, per 20 ms frame | 191 k = 8.0–11.9 % (CFW_C2_FAST; 373 k before 2026-12-13); kiss_fft: 377 k | 191 k = 8.0–11.9 % (373 k before); kiss_fft: 379 k |
+| 1600 encode / decode, per 40 ms frame | 660 k / 381 k (decode 744 k before 2026-12-13); kiss_fft: 889 k / 752 k | 662 k / 381 k (745 k before); kiss_fft: 892 k / 756 k |
 
 Encode is 25 % cheaper with `c2_fft.c` (its two complex FFTs per 10 ms get real input, now done at half size);
 decode only 1 %: it used kiss_fftr already, and its time goes to the per-harmonic synthesis and post filter.
@@ -58,7 +71,8 @@ target builds identical and needs no vendored code.
 Checks (`make test`): `tests/test_c2_fft.c` (c2_fft vs kiss_fft, every transform, N 8..512: relative error ~1.3e-7)
 and `tests/test_c2_vectors.c` (Codec 2 built once with kiss_fft as the reference and once with c2_fft, 4 s
 speech-like test signal, 3200 and 1600: decoder SNR >= 50 dB and max error <= 32 LSB, >= 90 % identical frames /
-98 % identical bits, chain segmental SNR >= 10 dB; measured: 100 % identical bits, decoder 60 / 70 dB).
+98 % identical bits, chain segmental SNR >= 10 dB; measured: 100 % identical bits, decoder 60 / 70 dB; with `CFW_C2_FAST` (2026-12-13)
+59.1 / 69.8 dB, the reference stays plain upstream).
 `FFT=kiss bench/run_bench.sh` benches the kiss_fft build.
 
 **Float FFT:** Codec 2 is a float codec throughout (float FFT, float model/LSP maths); a fixed-point FFT alone

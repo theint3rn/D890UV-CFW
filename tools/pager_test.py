@@ -3,7 +3,8 @@
 receiver on the wide FM built-in channel 2M CALL; the store (app/pager.c) and the screens (ui.c / ui_menu.c) are
 checked. Phase 3 of docs/POCSAG.md; the decoder itself is tools/pocsag_test.py.
 
-  python3 cfw/tools/pager_test.py --radio d890|d168 [--elf ELF] [--only ui,filter,ring] [--tag T]
+  python3 cfw/tools/pager_test.py --radio d890|d168 [--elf ELF] [--only ui,filter,ring,edit,blob] [--tag T]
+                                  [--monitor PORT] [--uart PORT]
 
   ui      settings: RIC 1600002 listed as "OPS TEAM" with alert 1; 3 pages at 1200 bit/s:
           store = 3 messages newest first, unread; popup "PAGE OPS TEAM" + alert tone + backlight on (it was off);
@@ -13,6 +14,14 @@ checked. Phase 3 of docs/POCSAG.md; the decoder itself is tools/pocsag_test.py.
   filter  show = listed RICs only, 1600002 (all functions) + 1234567 (function 1 only; the page is function 0):
           1 stored, 2 filtered; then polarity "normal only" with an inverted transmission: 0 stored.
   ring    36 pages at 2400 bit/s: 32 kept, 4 overwritten, newest / oldest right, text cut at 79 characters.
+  edit    radio menu editing with a cfw codeplug (synth.d8cp) loaded: Menu > Pager > Settings: Show = listed,
+          Polarity = normal, add RIC 555 "RADIO" function B alert Tone 4, add RIC 5 (all functions, alert off:
+          RIC 0-7 warning), add RIC 777 and delete it; leaving saves into the codeplug journal ("SAVED");
+          Channel settings > Pager = On on channel 1, Save now. The CPS reads the edits back (section 19 / CHEXT
+          via the journal); after a power cycle the radio still has them (s_pgr_cfg, "PAGER" badge) and the CPS reads
+          the same; a CPS write of what it read keeps them (folded into section 19).
+  blob    the same edits without a cfw codeplug (no journal): kept in the settings record, still there after a
+          power cycle.
 
 Settings are written straight into the firmware's s_pgr_cfg (the CPS side fills it through pager_cfg_set()).
 Screens: <emu>/out/pager_<radio>_<part>/lcd_NN.png; the strings drawn are logged by a hook on gfx_text."""
@@ -22,6 +31,7 @@ import re
 import struct
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -241,17 +251,245 @@ def part_ring(radio, elf, syms, C, tag):
     C("ring: newest = long page cut to 79 chars (flag CUT), oldest = M04",
       len(m) == 32 and m[0]["text"] == LONG[:TEXT] and m[0]["flags"] & 0x04 and m[-1]["text"] == "M04",
       (m[0]["text"][:8] if m else None, m[-1]["text"] if m else None))
-    C("ring: list shows 32 + 2 rows", has(win, 0, "PAGER 1/34"))
+    C("ring: list shows 32 + 3 rows", has(win, 0, "PAGER 1/35"))
     return out
+
+
+# ------------------------------------------------------------------ radio menu editing (edit / blob)
+EXPECT = dict(show=1, pol=1, rics=[(555, 2, 4, "RADIO"), (5, 0, 0, "")])
+
+
+def edit_session(radio, elf, name, monitor, uart, cpf=None):
+    """Renode with a monitor broker (+ the CPS link on USART1 + a gfx_text hook); returns helpers"""
+    sys.path.insert(0, os.path.join(HERE, "..", "..", "cfw_cps"))
+    sys.path.insert(0, os.path.join(HERE, "..", "..", "cfw_cps", "tools"))
+    if radio == "d168" and "D168UV" not in sys.argv:
+        sys.argv.append("D168UV")                    # emu_roundtrip picks the D168 emulator's ctl.py
+    import ui_test as U
+    import emu_roundtrip as ER
+    R = U.RADIOS[radio]
+    out = os.path.join(R["emu"], "out", name)
+    os.makedirs(out, exist_ok=True)
+    for f in os.listdir(out):
+        if f.endswith((".ppm", ".png")):
+            os.remove(os.path.join(out, f))
+    txt = os.path.join(out, "text.txt")
+    syms = OP.nm(elf)
+    hook = ("cpu AddHook 0x%08X \"import System; p = self.GetRegister(2).RawValue; "
+            "s = ''.join([chr(self.Bus.ReadByte(p + i)) for i in range(40)]).split(chr(0))[0]; "
+            "System.IO.File.AppendAllText('%s', s + chr(10))\"") % (syms["gfx_text"] & ~1, txt)
+    cmd = [sys.executable, os.path.join(R["emu"], "run.py")] + R["args"] + ["--elf", elf, "--seconds", "4", "--name", name,
+                                                                            "--serve", str(monitor), "--extra", hook]
+    if cpf:
+        cmd += ["--extra", "sysbus LoadBinary @%s 0x%08X" % (U.codeplug_bin(cpf, R["model"], out), R["base"])]
+    cmd += ["--uart-socket", "usart1:%d" % uart] if radio == "d168" else [
+        "--extra", 'emulation CreateServerSocketTerminal %d "progterm" false' % uart, "--extra", "connector Connect sysbus.usart1 progterm"]
+    subprocess.check_call(cmd, cwd=R["emu"], stdout=subprocess.DEVNULL)
+    if not ER.wait_port(monitor + 1, 30) and ER.wait_port(monitor, 30):
+        subprocess.Popen([sys.executable, os.path.join(R["emu"], "ctl.py"), "--port", str(monitor), "broker"], cwd=R["emu"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, start_new_session=True)
+    ER.wait_port(monitor + 1)
+    n = [0]
+
+    def run_for(t):
+        ER.talk(monitor, ["pause", 'emulation RunFor "00:00:%09.6f"' % t], timeout=300)
+
+    def keys(*ks, wait=0.45):
+        """key presses in emulated time (paused emulator); returns the strings drawn meanwhile"""
+        if os.path.exists(txt):
+            os.remove(txt)
+        L = ["pause"]
+        for k in ks:
+            L += ["lcd Press %d 150" % k, 'emulation RunFor "00:00:%09.6f"' % wait]
+        ER.talk(monitor, L, timeout=300)
+        return open(txt, errors="replace").read() if os.path.exists(txt) else ""
+
+    def shot(label):
+        n[0] += 1
+        p = os.path.join(out, "lcd_%02d_%s.ppm" % (n[0], label))
+        ER.talk(monitor, ["pause", "lcd Screenshot @%s" % p])
+        for _ in range(20):
+            if os.path.exists(p) and os.path.getsize(p) > 1000:
+                break
+            time.sleep(0.2)
+        subprocess.call([sys.executable, "-c", "import sys; from PIL import Image; Image.open(sys.argv[1]).save(sys.argv[2])",
+                         p, p[:-4] + ".png"])
+        return p
+
+    def read(addr, k):
+        out_ = ER.talk(monitor, ["pause", "sysbus ReadBytes 0x%08X %d" % (addr, k)])[-1]
+        return bytes(int(x, 16) for x in re.findall(r"\b0x([0-9A-Fa-f]{2})\b", out_))[:k]
+
+    def power_cycle():
+        if radio == "d168":
+            v = syms["g_vectors"]
+            on = ['cpu VectorTableOffset 0x%08X' % v, 'cpu SP `sysbus ReadDoubleWord 0x%08X`' % v,
+                  'cpu PC `sysbus ReadDoubleWord 0x%08X`' % (v + 4), 'board Set "A0" false']
+        else:
+            on = ["board PowerOn"]
+        ER.talk(monitor, ["pause", "board PowerOff", 'emulation RunFor "00:00:02.000000"', "machine Reset"] + on, timeout=300)
+        run_for(6.0)                                 # boot (NAND scan, codeplug check) to the main screen
+
+    def start():                                     # free running (the CPS link needs the firmware polling USART1)
+        ER.talk(monitor, ["start"])
+        time.sleep(1.0)
+
+    def quit_():
+        try:
+            ER.talk(monitor, ["quit"], timeout=20)
+        except Exception:                            # noqa: BLE001
+            pass
+    return dict(start=start, keys=keys, shot=shot, read=read, run_for=run_for, power_cycle=power_cycle, quit=quit_, syms=syms,
+                port="tcp:127.0.0.1:%d" % uart, out=out, R=R)
+
+
+def menu_edits(S, C, label):
+    """Menu > Pager > Settings edits (EXPECT), then Channel settings > Pager = On, Save now; returns texts"""
+    K = S["keys"]
+    K(KEY_EXIT, KEY_EXIT, KEY_EXIT)
+    K(KEY_MENU, *([KEY_UP] * 6), KEY_MENU)                 # root -> Pager (6th from the end) -> message list
+    t = K(KEY_DOWN, KEY_MENU)                              # "(no pages)", Settings -> PAGER SETTINGS
+    C("%s: Pager > Settings list (Show, Polarity, Add RIC)" % label, all(x in t for x in ("PAGER SETTINGS", "Show", "Polarity", "Add RIC")))
+    S["shot"]("settings_empty")
+    K(KEY_MENU, KEY_DOWN, KEY_MENU)                        # Show: all -> listed
+    K(KEY_DOWN, KEY_MENU, KEY_DOWN, KEY_MENU)              # Polarity: auto -> normal
+    t = K(KEY_DOWN, KEY_MENU)                              # Add RIC -> editor
+    C("%s: RIC editor (RIC, Name, Functions, Alert, Store)" % label, all(x in t for x in ("PAGER RIC", "Name", "Functions", "Alert", "Store")))
+    K(KEY_MENU, 6, 6, 6, KEY_MENU)                         # RIC: 555
+    K(KEY_DOWN, KEY_MENU)                                  # Name: multi-tap "RADIO"
+    t = K(8, 8, 8, 3, 4, 5, 5, 5, 7, 7, 7)
+    S["shot"]("name_entry")
+    K(KEY_MENU)
+    t = K(KEY_DOWN, KEY_MENU)                              # Functions
+    t = K(3, 5, 6)                                         # toggle A, C, D off -> B only
+    C("%s: function editor (All, A..D toggles)" % label, "FUNCTIONS" in t and "All functions" in t)
+    S["shot"]("functions")
+    K(KEY_EXIT)
+    K(KEY_DOWN, KEY_MENU, KEY_DOWN, KEY_DOWN, KEY_DOWN, KEY_MENU)   # Alert: Tone 1 -> Tone 4
+    t = K(KEY_DOWN)
+    C("%s: RIC editor shows 555 / RADIO / B / Tone 4" % label, all(x in t for x in ("555", "RADIO", "Tone 4")))
+    S["shot"]("ric_editor")
+    t = K(KEY_MENU, wait=0.3)                              # Store
+    C("%s: RIC added popup" % label, "RIC ADDED" in t, [x for x in t.split("\n") if "RIC" in x][:3])
+    K(KEY_DOWN, KEY_MENU, KEY_MENU, 6, KEY_MENU)           # Add RIC 5
+    K(KEY_DOWN, KEY_DOWN, KEY_DOWN, KEY_MENU, KEY_UP, KEY_MENU)   # Alert: Off
+    t = K(KEY_DOWN, KEY_MENU, wait=0.3)                    # Store
+    C("%s: RIC 0-7 warning (function A never received)" % label, "WARNING RIC 0-7" in t)
+    S["run_for"](1.7)
+    K(KEY_DOWN, KEY_MENU, KEY_MENU, 8, 8, 8, KEY_MENU)     # Add RIC 777 ...
+    K(KEY_DOWN, KEY_DOWN, KEY_DOWN, KEY_DOWN, KEY_MENU)    # ... Store
+    S["run_for"](1.7)
+    t = K(KEY_MENU, KEY_UP, wait=0.45)                     # open 777 again, Delete (last row)
+    C("%s: existing RIC has Delete" % label, "777" in t and "Delete" in t)
+    t = K(KEY_MENU, wait=0.3)
+    C("%s: RIC deleted" % label, "RIC DELETED" in t)
+    S["run_for"](1.7)
+    t = K(KEY_UP)
+    C("%s: settings list: listed, normal, 555 RADIO (B), 5 (all), Add RIC 2/16" % label,
+      all(x in t for x in ("listed", "normal", "555 RADIO", "5", "Add RIC", "2/16")) and "777" not in t)
+    S["shot"]("settings_list")
+    save = K(KEY_EXIT, wait=0.3)                           # leaving saves
+    S["shot"]("saved")
+    S["run_for"](1.7)
+    K(KEY_EXIT, KEY_EXIT)                                  # pager list -> root -> main
+    K(KEY_MENU, *([KEY_DOWN] * 10), KEY_MENU)             # root -> Channel settings (row 11)
+    t = K(KEY_UP, 12)                                      # Mode -> (wrap) Pager, '#' = next value
+    C("%s: Channel settings: Pager On (popup)" % label, "Pager" in t and "PAGER ON" in t)
+    S["shot"]("chan_pager")
+    S["run_for"](1.7)
+    K(KEY_EXIT, KEY_UP, KEY_UP, KEY_MENU)                 # -> root menu, Save now (2nd from the end)
+    S["run_for"](2.0)
+    return save
+
+
+def cfg_bytes(show=0, pol=0, rics=()):
+    return b"".join(struct.pack("<I", w) for w in cfg_words(show, pol, rics))
+
+
+def part_edit(radio, elf, syms, C, tag, a):
+    sys.path.insert(0, os.path.join(HERE, "..", "..", "cfw_cps"))
+    from cps import codeplug as CP, stock as ST, ops
+    import tempfile
+    cp0 = CP.load(os.path.join(HERE, "..", "..", "cfw_cps", "examples", "synth.d8cp"))
+    model = "D168UV" if radio == "d168" else "D890UV"
+    if cp0.model != model:
+        ST.convert_model(cp0, model)
+    tmp = tempfile.mkdtemp()
+    cpf = os.path.join(tmp, "synth.d8cp")
+    CP.save(cp0, cpf)
+    S = edit_session(radio, elf, "pager_%s%s_edit" % (radio, tag), a.monitor, a.uart, cpf)
+    try:
+        S["run_for"](4.0)
+        save = menu_edits(S, C, "edit")
+        C("edit: leaving Settings saves to the codeplug journal", "SAVED" in save and "to the codeplug" in save,
+          [x for x in save.split("\n") if "SAV" in x or "codeplug" in x][:2])
+        cfgb = cfg_bytes(**EXPECT)
+        got = S["read"](syms["s_pgr_cfg"], 324)
+        C("edit: radio settings (s_pgr_cfg) = the edits", got == cfgb, got[:12].hex())
+        S["start"]()
+        _, raw, inf = ops.read_radio(S["port"], log=lambda s: None, timeout=10)
+        cp = CP.decode(raw)
+        want = CP.PagerSettings("listed", "normal", [CP.PagerRic(555, "RADIO", 2, 4), CP.PagerRic(5, "", 0, 0)])
+        C("edit: CPS reads the pager settings back (CRC valid)", inf["valid"] and cp.pager == want, cp.pager)
+        C("edit: CPS reads channel 1 as a pager channel (25 kHz), channel 2 not",
+          cp.channels[0].pager and cp.channels[0].wide and not cp.channels[1].pager)
+        S["power_cycle"]()
+        got = S["read"](syms["s_pgr_cfg"], 324)
+        t = S["keys"](KEY_EXIT, wait=1.0)
+        S["shot"]("after_power_cycle")
+        C("edit: after a power cycle: settings kept, channel 1 still PAGER", got == cfgb and "PAGER" in t, got[:12].hex())
+        S["start"]()
+        _, raw2, _ = ops.read_radio(S["port"], log=lambda s: None, timeout=10)
+        C("edit: CPS read after the power cycle = the same", raw2 == raw)
+        data = ops.write_radio(S["port"], cp, log=lambda s: None, timeout=10)
+        S["run_for"](2.0)
+        S["start"]()
+        _, raw3, _ = ops.read_radio(S["port"], log=lambda s: None, timeout=10)
+        cp3 = CP.decode(raw3)
+        got = S["read"](syms["s_pgr_cfg"], 324)
+        C("edit: CPS writes it back: section 19 + CHEXT carry the edits, radio unchanged",
+          data is not None and raw3 == data and cp3.pager == want and cp3.channels[0].pager and got == cfgb)
+    except Exception as e:                           # noqa: BLE001
+        C("edit: exception", False, repr(e))
+    finally:
+        S["quit"]()
+    return S["out"]
+
+
+def part_blob(radio, elf, syms, C, tag, a):
+    S = edit_session(radio, elf, "pager_%s%s_blob" % (radio, tag), a.monitor, a.uart)
+    try:
+        S["run_for"](4.0)
+        S["keys"](KEY_EXIT, *[int(d) + 1 for d in str(OP.RADIO[radio]["first"])], 12, wait=0.35)   # built-in FM channel
+        S["run_for"](1.0)
+        save = menu_edits(S, C, "blob")
+        C("blob: no codeplug journal: kept in the radio", "kept in the radio" in save,
+          [x for x in save.split("\n") if "SAV" in x or "kept" in x][:2])
+        cfgb = cfg_bytes(**EXPECT)
+        S["power_cycle"]()
+        got = S["read"](syms["s_pgr_cfg"], 324)
+        t = S["keys"](KEY_EXIT, wait=1.0)
+        S["shot"]("after_power_cycle")
+        C("blob: after a power cycle: settings kept (settings record), channel still PAGER", got == cfgb and "PAGER" in t,
+          got[:12].hex())
+    except Exception as e:                           # noqa: BLE001
+        C("blob: exception", False, repr(e))
+    finally:
+        S["quit"]()
+    return S["out"]
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--radio", default="d890", choices=list(OP.RADIO))
     ap.add_argument("--elf")
-    ap.add_argument("--only", default="ui,filter,ring")
+    ap.add_argument("--only", default="ui,filter,ring,edit,blob")
     ap.add_argument("--tag", default="")
+    ap.add_argument("--monitor", type=int)
+    ap.add_argument("--uart", type=int)
     a = ap.parse_args()
+    a.monitor = a.monitor or (1397 if a.radio == "d890" else 1497)
+    a.uart = a.uart or (3497 if a.radio == "d890" else 3597)
     elf = os.path.abspath(a.elf or OP.RADIO[a.radio]["elf"])
     syms = OP.nm(elf)
     need = ["s_pgr_cfg", "s_pgr_msg", "s_pgr_n", "s_pgr_stats", "gfx_text", "g_dbg_pager", "g_sig_dbg"]
@@ -260,7 +498,10 @@ def main():
         raise SystemExit("ELF lacks %s" % ", ".join(miss))
     C = Check()
     for part in a.only.split(","):
-        {"ui": part_ui, "filter": part_filter, "ring": part_ring}[part](a.radio, elf, syms, C, a.tag)
+        if part in ("edit", "blob"):
+            {"edit": part_edit, "blob": part_blob}[part](a.radio, elf, syms, C, a.tag, a)
+        else:
+            {"ui": part_ui, "filter": part_filter, "ring": part_ring}[part](a.radio, elf, syms, C, a.tag)
     ok = sum(1 for _, r in C.res if r)
     print("RESULT: %s (%d/%d)" % ("PASS" if ok == len(C.res) else "FAIL", ok, len(C.res)))
     return 0 if ok == len(C.res) else 1

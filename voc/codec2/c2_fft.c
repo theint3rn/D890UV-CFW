@@ -107,6 +107,47 @@ static void real_post(COMP *z, int nc)
     }
 }
 
+/* c2fftr_lpc: real forward FFT (N = NMAX) of x[0 .. L-1] followed by zeros (the decoder's LPC spectra, aks_to_M2 and
+ * lpc_post_filter: order + 1 = 11 coefficients). X[k] = A(z_k), A(z) = sum x[n] z^n, z_k = e^(-2 pi i k / N).
+ * Split A(z) = E(z^2) + z O(z^2) (even / odd coefficients, Horner in w = z^2); then A(-z) = E(z^2) - z O(z^2),
+ * and z_(N/2 - k) = -conj(z_k), so with real x: X[N/2 - k] = conj(E - z O). One pair of bins per k = 0 .. N/4.
+ * Same values as the FFT to float rounding (tests/test_c2_fft.c, test_c2_vectors.c). */
+static inline __attribute__((always_inline)) void lpc_bins(const float *x, int ne, int no, COMP *out)
+{
+    const int H = C2FFT_NMAX / 2;
+    for(int k = 0; k <= C2FFT_NMAX / 4; k++) {
+        const float zr = s_tw[k].real, zi = s_tw[k].imag, wr = s_tw[2 * k].real, wi = s_tw[2 * k].imag;
+        float er = ne > 0 ? x[2 * (ne - 1)] : 0, ei = 0, or_ = no > 0 ? x[2 * (no - 1) + 1] : 0, oi = 0;
+#pragma GCC unroll 8
+        for(int m = ne - 2; m >= 0; m--) {            /* E(w), Horner from the top coefficient */
+            const float t = er * wr - ei * wi;
+            ei = er * wi + ei * wr;
+            er = t + x[2 * m];
+        }
+#pragma GCC unroll 8
+        for(int m = no - 2; m >= 0; m--) {            /* O(w) */
+            const float t = or_ * wr - oi * wi;
+            oi = or_ * wi + oi * wr;
+            or_ = t + x[2 * m + 1];
+        }
+        const float pr = zr * or_ - zi * oi, pi = zr * oi + zi * or_;      /* z O */
+        out[k].real = er + pr;
+        out[k].imag = ei + pi;
+        if(k != H - k) {
+            out[H - k].real = er - pr;
+            out[H - k].imag = pi - ei;
+        }
+    }
+    out[0].imag = 0;
+    out[H].imag = 0;
+}
+
+void c2fftr_lpc(const float *x, int L, COMP *out)
+{
+    if(L == 11) { lpc_bins(x, 6, 5, out); }           /* LPC order 10: constant trip counts, unrolled */
+    else { lpc_bins(x, (L + 1) / 2, L / 2, out); }
+}
+
 void c2fftr(c2fftr_cfg cfg, const float *in, COMP *out)
 {
     const int nc = cfg->nfft / 2;

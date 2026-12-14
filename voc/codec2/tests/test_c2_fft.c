@@ -67,6 +67,25 @@ int main(void)
             free(kf); free(ki); c2fft_free(cf); c2fft_free(ci);
         }
     }
+    {                                                      /* c2fftr_lpc: real forward 512 of L inputs, zeros after */
+        kiss_fftr_cfg kf = kiss_fftr_alloc(512, 0, NULL, NULL);
+        c2fftr_cfg cf = c2fftr_alloc(512, 0, NULL, NULL);
+        static const int Ls[] = { 0, 1, 2, 7, 11, 16, 17 };
+        for(unsigned t = 0; t < sizeof Ls / sizeof Ls[0]; t++) {
+            for(int rep = 0; rep < 20; rep++) {
+                memset(x, 0, sizeof x);
+                for(int i = 0; i < Ls[t]; i++) { x[i] = rep ? rnd() * 3.0f : (i == 0 ? 1.0f : -0.9f * x[i - 1]); }
+                kiss_fftr(kf, x, (kiss_fft_cpx *)c);
+                for(int i = 0; i <= 256; i++) { d[i].real = 1e9f; d[i].imag = 1e9f; }   /* every bin must be written */
+                c2fftr_lpc(x, Ls[t], d);
+                double e = rel_err((float *)d, (float *)c, 2 * 257);
+                if(d[0].imag != 0 || d[256].imag != 0) { e = 1; }
+                if(rep == 19) { char w[40]; snprintf(w, sizeof w, "c2fftr_lpc, L = %d", Ls[t]); check(w, 512, e); }
+                else if(!(e < 1e-5)) { check("real forward, sparse", 512, e); }
+            }
+        }
+        free(kf); c2fft_free(cf);
+    }
     if(c2fft_alloc(384, 0, NULL, NULL) != NULL || c2fft_alloc(1024, 0, NULL, NULL) != NULL) { printf("bad N accepted FAIL\n"); s_fail++; }
     printf("%s\n", s_fail ? "c2_fft: FAIL" : "c2_fft: PASS");
     return s_fail != 0;

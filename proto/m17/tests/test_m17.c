@@ -475,6 +475,99 @@ static void test_packet(void)
     CHECK_EQ(m17_tx_packet_frames(823), 33);
 }
 
+/* The Viterbi before 2026-12-13 (straightforward form): the current one must make the same decisions. */
+static unsigned ref_par5(unsigned v)
+{
+    v ^= v >> 4;
+    v ^= v >> 2;
+    v ^= v >> 1;
+    return v & 1u;
+}
+
+static int ref_viterbi(const uint8_t *soft, size_t nsoft, const uint8_t *p, size_t plen, size_t n, uint8_t *out)
+{
+    uint16_t dec[244];
+    uint32_t m[16], nm[16];
+    const uint32_t INF = 0x3FFFFFFFu;
+    for (int s = 0; s < 16; s++)
+        m[s] = INF;
+    m[0] = 0;
+    size_t k = 0, ci = 0;
+    for (size_t t = 0; t < n; t++) {
+        int have[2];
+        unsigned v[2];
+        for (int j = 0; j < 2; j++, ci++) {
+            have[j] = p[ci % plen] != 0;
+            v[j] = 128;
+            if (have[j])
+                v[j] = k < nsoft ? soft[k++] : 128u;
+        }
+        uint16_t d = 0;
+        for (unsigned ns = 0; ns < 16; ns++) {
+            unsigned b = ns & 1u;
+            uint32_t best = INF;
+            unsigned bx = 0;
+            for (unsigned x = 0; x < 2; x++) {
+                unsigned ps = (ns >> 1) | (x << 3);
+                if (m[ps] >= INF)
+                    continue;
+                unsigned r = ((ps << 1) | b) & 0x1Fu;
+                uint32_t bm = 0;
+                if (have[0])
+                    bm += ref_par5(r & 0x19u) ? 255u - v[0] : v[0];
+                if (have[1])
+                    bm += ref_par5(r & 0x17u) ? 255u - v[1] : v[1];
+                if (m[ps] + bm < best) {
+                    best = m[ps] + bm;
+                    bx = x;
+                }
+            }
+            nm[ns] = best;
+            if (bx)
+                d |= (uint16_t)(1u << ns);
+        }
+        dec[t] = d;
+        memcpy(m, nm, sizeof m);
+    }
+    unsigned s = 0;
+    for (size_t t = n; t-- > 0;) {
+        out[t] = (uint8_t)(s & 1u);
+        s = ((s >> 1) | (((dec[t] >> s) & 1u) << 3)) & 15u;
+    }
+    return (int)((m[0] + 127u) / 255u);
+}
+
+static void test_viterbi_ref(void)
+{
+    for (unsigned r = 0; r < 32; r++)
+        CHECK_EQ(m17_vit_out[r], (uint8_t)(ref_par5(r & 0x19u) << 1 | ref_par5(r & 0x17u)));
+    static const struct { const uint8_t *p; size_t plen, n; } C[] = {{M17_P1, 61, 244}, {M17_P2, 12, 148}, {M17_P3, 8, 210}};
+    int bad = 0;
+    for (int it = 0; it < 3000; it++) {
+        int c = it % 3;
+        uint8_t in[244], code[488], soft[488], o1[244], o2[244];
+        for (size_t i = 0; i < C[c].n; i++)
+            in[i] = (uint8_t)(i + 4 < C[c].n ? rnd() & 1u : 0u);
+        m17_conv_encode(in, C[c].n, code);
+        size_t ns = m17_puncture(code, 2 * C[c].n, C[c].p, C[c].plen, soft);
+        unsigned noise = (unsigned)(it / 3 % 8) * 24u;     /* clean .. heavy, incl. ties (equal soft values) */
+        for (size_t i = 0; i < ns; i++) {
+            int v = soft[i] ? 255 : 0;
+            int e = noise ? (int)(rnd() % (2u * noise + 1u)) - (int)noise : 0;
+            v += soft[i] ? -abs(e) * 2 : abs(e) * 2;
+            if (it % 7 == 0)
+                v = (int)(rnd() % 3u) * 127;                /* coarse values: many ties */
+            soft[i] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+        }
+        size_t nsoft = it % 11 == 0 ? ns - 7 : ns;           /* short input: erasures at the end */
+        int e1 = m17_viterbi_punct(soft, nsoft, C[c].p, C[c].plen, C[c].n, o1);
+        int e2 = ref_viterbi(soft, nsoft, C[c].p, C[c].plen, C[c].n, o2);
+        if (e1 != e2 || memcmp(o1, o2, C[c].n) != 0)
+            bad++;
+    }
+    CHECK_EQ(bad, 0);
+}
+
 int main(void)
 {
     test_vectors();
@@ -482,6 +575,7 @@ int main(void)
     test_stream();
     test_stream_gnss();
     test_packet();
+    test_viterbi_ref();
     printf("m17: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

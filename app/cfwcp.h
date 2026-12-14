@@ -125,7 +125,7 @@ typedef struct {
     char     name[12];                /* printable ASCII, NUL padded, not NUL ended when 12 long */
     uint16_t reserved;
 } cp_pager_ric_t;
-typedef struct {
+typedef struct cp_pager {
     uint8_t  version;                 /* CP_PAGER_VERSION */
     uint8_t  show;                    /* 0 all messages, 1 listed RICs only */
     uint8_t  polarity;                /* 0 auto, 1 normal, 2 inverted */
@@ -209,20 +209,26 @@ uint16_t cfwcp_member(uint32_t first, int k);                 /* pool16[first + 
  * edit entries (same format as the stock entries: u8 table, u8 col, u16 row, u16 len, text), then a 4-byte CRC fix
  * entry (table 0xEF) that keeps the codeplug CRC in the header unchanged, so only the flash page(s) holding the
  * journal are rewritten. Tables: 21 = stock OptionalSetting (stock CSV value), 0xE0 = cfw settings record (col =
- * CP_SET_* field, decimal text), 0xE2 = cfw channel field (col = CP_CH_*, row = channel index, decimal text). */
+ * CP_SET_* field, decimal text), 0xE2 = cfw channel field (col = CP_CH_*, row = channel index, decimal text),
+ * 0xE3 = pager settings edited in the radio (col 0, row 0, the whole section 19 cp_pager_t record as binary text;
+ * the CPS decodes it like section 19, the radio prefers it to section 19). */
 #define CP_JT_OPTIONAL  21u
 #define CP_JT_SETTINGS  0xE0u
 #define CP_JT_CHANNEL   0xE2u
+#define CP_JT_PAGER     0xE3u
 #define CP_JT_MARK      0xEEu
 #define CP_JT_CRCFIX    0xEFu
 enum { CP_SET_KEY_P1 = 0, CP_SET_KEY_P2, CP_SET_KEY_PF1, CP_SET_KEY_PF2, CP_SET_KEY_PF3, CP_SET_KEY_PF3L,
        CP_SET_ENCRYPTION = 6, CP_SET_SMS_FORMAT = 7, CP_SET_START_ZONE = 8, CP_SET_START_CH = 9, CP_SET_BATT_PCT = 10,
        CP_SET_THEME = 11 };
-enum { CP_CH_POWER = 0 };
+enum { CP_CH_POWER = 0, CP_CH_PAGER = 1 };
 typedef struct { uint8_t table, col; uint16_t row; char text[8]; } cp_edit_t;
 int      cfwcp_journal_spare(void);       /* bytes the journal may use (0 = no room / no codeplug) */
 int      cfwcp_journal_read(cp_edit_t *out, int max);             /* edits stored in the journal now */
 bool     cfwcp_journal_write(const cp_edit_t *e, int n);          /* replace the journal; false = no room / HW build */
+/* the same, and the pager record entry (0xE3): pg = new record, NULL = keep the one in the journal (if any) */
+bool     cfwcp_journal_write_pager(const cp_edit_t *e, int n, const cp_pager_t *pg);
+bool     cfwcp_journal_pager(cp_pager_t *out);  /* pager record edited in the radio (journal 0xE3); false = none; out may be NULL */
 uint32_t cfwcp_crc32(const void *p, uint32_t n);
 bool     cfwcp_recover(void);            /* boot: finish a journal rewrite cut by power loss (redo copy) */
 

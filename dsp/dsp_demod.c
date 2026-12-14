@@ -168,6 +168,7 @@ static float mf_at(dsp_demod_t *d, uint32_t i)
     while(p < 0) { p += DSP_XH; }
     const float *xp = &d->xh[p + DSP_XH], *tp = d->taps;
     float acc = 0;
+#pragma GCC unroll 4          /* same order of the sums (bit-exact), fewer loop instructions per tap */
     for(uint32_t t = 0; t < d->ntaps; t++) { acc += tp[t] * xp[-(int32_t)t]; }
     d->mf_i[d->mf_w] = (int32_t)i;
     d->mf_v[d->mf_w] = acc;

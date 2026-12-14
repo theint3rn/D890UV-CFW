@@ -102,6 +102,8 @@ size_t m17_puncture(const uint8_t *in, size_t n, const uint8_t *p, size_t plen, 
  * bits (flush included), returns corrected-bit metric estimate or -1. Max 244 steps. */
 int m17_viterbi_punct(const uint8_t *soft, size_t nsoft, const uint8_t *p, size_t plen, size_t n_steps,
                       uint8_t *out);
+/* expected code bits (G1 << 1 | G2) per encoder register value 0..31 (used by the Viterbi) */
+extern const uint8_t m17_vit_out[32];
 extern const uint8_t M17_P1[61];
 extern const uint8_t M17_P2[12];
 extern const uint8_t M17_P3[8];

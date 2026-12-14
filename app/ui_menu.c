@@ -129,7 +129,7 @@ static uint32_t ne_val(int from, int len)
 
 /* ------------------------------------------------------------------ text entry (SMS), multi-tap */
 static const char *const k_tap[10] = { " 0", ".,?!1-", "ABC2", "DEF3", "GHI4", "JKL5", "MNO6", "PQRS7", "TUV8", "WXYZ9" };
-static struct { char t[SMS_MAX_TEXT + 1]; int n, last_key, tap; uint32_t last_t; bool lower; void (*done)(void); const char *title; } s_te;
+static struct { char t[SMS_MAX_TEXT + 1]; int n, max, last_key, tap; uint32_t last_t; bool lower; void (*done)(void); const char *title, *ok; } s_te;
 
 static void te_draw(void)
 {
@@ -144,9 +144,9 @@ static void te_draw(void)
         if(s_te.n - p < cols) { gfx_rect(4 + k * 6, y + 8, 5, 1, C_YELLOW); break; }
     }
     char h[28], *q = fmt_u(h, (uint32_t)s_te.n, 1);
-    q = fmt_s(q, "/"); q = fmt_u(q, SMS_MAX_TEXT, 1); fmt_s(q, s_te.lower ? " abc #" : " ABC #");
+    q = fmt_s(q, "/"); q = fmt_u(q, (uint32_t)s_te.max, 1); fmt_s(q, s_te.lower ? " abc #" : " ABC #");
     gfx_text(4, LCD_H - 23, h, C_GREY, C_BLACK, 1);
-    ui_softkeys("SEND", "BACK");
+    ui_softkeys(s_te.ok, "BACK");
 }
 
 static bool te_key(int i, int k)
@@ -162,7 +162,7 @@ static bool te_key(int i, int k)
         } else {
             s_te.tap = 0;
         }
-        if(s_te.n < SMS_MAX_TEXT) {
+        if(s_te.n < s_te.max) {
             char c = set[s_te.tap];
             if(s_te.lower && c >= 'A' && c <= 'Z') { c = (char)(c + 32); }
             s_te.t[s_te.n++] = c;
@@ -177,13 +177,14 @@ static bool te_key(int i, int k)
 }
 static const um_scr_t k_texted = { NULL, zero, NULL, NULL, te_key, te_draw, NULL };
 
-static void texted(const char *title, const char *init, void (*done)(void))
+static void texted_n(const char *title, const char *init, int max, const char *ok, void (*done)(void))
 {
     memset(&s_te, 0, sizeof s_te);
-    s_te.title = title; s_te.done = done; s_te.last_key = -1;
-    if(init) { strncpy(s_te.t, init, SMS_MAX_TEXT); s_te.n = (int)strlen(s_te.t); }
+    s_te.title = title; s_te.done = done; s_te.last_key = -1; s_te.max = max; s_te.ok = ok;
+    if(init) { strncpy(s_te.t, init, (size_t)max); s_te.n = (int)strlen(s_te.t); }
     push(&k_texted, 0);
 }
+static void texted(const char *title, const char *init, void (*done)(void)) { texted_n(title, init, SMS_MAX_TEXT, "SEND", done); }
 
 /* ------------------------------------------------------------------ zones */
 static int zl_count(void) { return zone_count() + 1; }
@@ -918,17 +919,193 @@ static const char *pi_help(int i)
 {
     if(i <= PI_DISC) { return "POCSAG receiver"; }
     if(i <= PI_ALERT) { return "message store"; }
-    return i == PI_CLEAR ? "" : "set in the CPS";
+    return i == PI_CLEAR ? "" : "Pager > Settings or CPS";
 }
 static const um_scr_t k_pagerinfo = { "PAGER INFO", pi_count, pi_item, pi_select, NULL, NULL, pi_help };
 
-/* message list: newest first, then "Delete all" and "Receiver info" */
-static int pg_count(void) { return pager_count() + 2; }
+/* Settings (Menu > Pager > Settings): show, polarity, RIC list. Edits go to pager_cfg_edit(); leaving the screen
+ * saves them like the other radio settings (codeplug journal entry 0xE3, else the settings record). */
+static const char *const k_pshow[] = { "all", "listed" };
+static const char *const k_ppol[] = { "auto", "normal", "inverted" };
+static const char *const k_palert[] = { "Off", "Tone 1", "Tone 2", "Tone 3", "Tone 4", "Tone 5" };
+static pager_ric_t s_re;                                 /* RIC being edited ... */
+static int s_re_i;                                       /* ... its index, -1 = new */
+
+static char *pg_funcs(char *p, uint8_t m)               /* function mask: "all" or the letters A..D (= 0..3) */
+{
+    if(!m || m == 0x0F) { return fmt_s(p, "all"); }
+    for(int b = 0; b < 4; b++) { if(m & (1u << b)) { *p++ = (char)('A' + b); } }
+    *p = 0;
+    return p;
+}
+static char *pg_ricname(char *p, const pager_ric_t *r)
+{
+    p = fmt_u(p, r->ric, 1);
+    if(r->name[0]) { *p++ = ' '; char n[13]; memcpy(n, r->name, 12); n[12] = 0; copy_name(p, n, 12); p += strlen(p); }
+    return p;
+}
+static void pc_set(const pager_cfg_t *c) { pager_cfg_edit(c); }
+static void set_pshow(int v) { pager_cfg_t c = *pager_cfg(); c.show = (uint8_t)v; pc_set(&c); }
+static void set_ppol(int v) { pager_cfg_t c = *pager_cfg(); c.polarity = (uint8_t)v; pc_set(&c); }
+
+/* function mask editor: All, then A..D toggles */
+static int pf_count(void) { return 5; }
+static void pf_item(int i, char *l, char *v)
+{
+    static const char *const n[5] = { "All functions", "A (function 0)", "B (function 1)", "C (function 2)", "D (function 3)" };
+    fmt_s(l, n[i]);
+    bool all = !s_re.func_mask || s_re.func_mask == 0x0F;
+    if(!i) { fmt_s(v, all ? "<" : ""); return; }
+    fmt_s(v, (all || (s_re.func_mask & (1u << (i - 1)))) ? "on" : "off");
+}
+static void pf_select(int i)
+{
+    if(!i) { s_re.func_mask = 0; return; }
+    uint8_t m = s_re.func_mask ? s_re.func_mask : 0x0F;
+    m ^= (uint8_t)(1u << (i - 1));
+    if(!m) { ui_popup("FUNCTIONS", "keep at least one", C_RED); return; }
+    s_re.func_mask = m == 0x0F ? 0 : m;
+}
+static const char *pf_help(int i) { return i ? "Menu = on / off" : "every function"; }
+static const um_scr_t k_pgfunc = { "FUNCTIONS", pf_count, pf_item, pf_select, NULL, NULL, pf_help };
+
+/* one RIC: number, name, functions, alert, then Store / Delete (Exit = discard) */
+enum { RE_RIC, RE_NAME, RE_FUNC, RE_ALERT, RE_SAVE, RE_DEL, RE_N };
+static int re_count(void) { return s_re_i < 0 ? RE_DEL : RE_N; }
+static void re_item(int i, char *l, char *v)
+{
+    static const char *const n[RE_N] = { "RIC", "Name", "Functions", "Alert", "Store", "Delete" };
+    fmt_s(l, n[i]);
+    char nm[13];
+    switch(i) {
+    case RE_RIC: fmt_u(v, s_re.ric, 1); break;
+    case RE_NAME: memcpy(nm, s_re.name, 12); nm[12] = 0; copy_name(v, nm[0] ? nm : "-", 12); break;
+    case RE_FUNC: pg_funcs(v, s_re.func_mask); break;
+    case RE_ALERT: fmt_s(v, k_palert[s_re.alert <= 5 ? s_re.alert : 1]); break;
+    default: break;
+    }
+}
+static const char *re_help(int i)
+{
+    switch(i) {
+    case RE_RIC: return "capcode 0..2097151";
+    case RE_NAME: return "shown instead of RIC";
+    case RE_FUNC: return "A..D = function 0..3";
+    case RE_ALERT: return "popup, tone, light";
+    case RE_SAVE: return pager_ric_unreachable(s_re.ric, s_re.func_mask) ? "RIC 0-7 fn A: no RX" : "Menu = keep this RIC";
+    default: return "remove this RIC";
+    }
+}
+static void ric_done(void)
+{
+    if(!s_ne.n) { pop(); return; }
+    uint32_t v = ne_val(0, s_ne.n);
+    if(v > 0x1FFFFFu) { ui_popup("RIC TOO BIG", "max 2097151", C_RED); return; }
+    s_re.ric = v;
+    pop();
+}
+static void name_done(void)
+{
+    memset(s_re.name, 0, sizeof s_re.name);
+    memcpy(s_re.name, s_te.t, (size_t)(s_te.n < 12 ? s_te.n : 12));
+    pop();
+}
+static void set_palert(int v) { s_re.alert = (uint8_t)v; }
+static void re_select(int i)
+{
+    pager_cfg_t c = *pager_cfg();
+    char nm[13], lb[24];
+    switch(i) {
+    case RE_RIC: numed("RIC", "0 .. 2097151", 7, NULL, false, ric_done); break;
+    case RE_NAME: memcpy(nm, s_re.name, 12); nm[12] = 0; texted_n("NAME", nm, 12, "OK", name_done); break;
+    case RE_FUNC: push(&k_pgfunc, 0); break;
+    case RE_ALERT: choose("ALERT", k_palert, 6, s_re.alert <= 5 ? s_re.alert : 1, set_palert); break;
+    case RE_SAVE:
+        for(int k = 0; k < c.nric; k++) {
+            if(k != s_re_i && c.ric[k].ric == s_re.ric) { ui_popup("RIC ALREADY LISTED", "", C_RED); return; }
+        }
+        if(s_re_i < 0) {
+            if(c.nric >= PAGER_RIC_N) { ui_popup("RIC LIST FULL", "16 RICs", C_RED); return; }
+            c.ric[c.nric++] = s_re;
+        } else {
+            c.ric[s_re_i] = s_re;
+        }
+        pc_set(&c);
+        pop();
+        pg_ricname(lb, &s_re);
+        if(pager_ric_unreachable(s_re.ric, s_re.func_mask)) { ui_popup("WARNING RIC 0-7", "func A never received", C_ORANGE); }
+        else { ui_popup(s_re_i < 0 ? "RIC ADDED" : "RIC CHANGED", lb, C_GREEN); }
+        break;
+    case RE_DEL:
+        if(s_re_i >= 0 && s_re_i < c.nric) {
+            memmove(&c.ric[s_re_i], &c.ric[s_re_i + 1], sizeof c.ric[0] * (size_t)(c.nric - s_re_i - 1));
+            c.nric--;
+            memset(&c.ric[c.nric], 0, sizeof c.ric[0]);
+            pc_set(&c);
+        }
+        pop();
+        ui_popup("RIC DELETED", "", C_ORANGE);
+        break;
+    default: break;
+    }
+}
+static const um_scr_t k_ricedit = { "PAGER RIC", re_count, re_item, re_select, NULL, NULL, re_help };
+
+/* settings list: Show, Polarity, the RICs, Add RIC */
+static int ps_count(void) { int n = pager_cfg()->nric; return 2 + n + (n < PAGER_RIC_N); }
+static void ps_item(int i, char *l, char *v)
+{
+    const pager_cfg_t *c = pager_cfg();
+    if(i == 0) { fmt_s(l, "Show"); fmt_s(v, k_pshow[c->show & 1]); return; }
+    if(i == 1) { fmt_s(l, "Polarity"); fmt_s(v, k_ppol[c->polarity <= 2 ? c->polarity : 0]); return; }
+    int k = i - 2;
+    if(k >= c->nric) { fmt_s(l, "Add RIC"); char *p = fmt_u(v, c->nric, 1); fmt_s(p, "/16"); return; }
+    pg_ricname(l, &c->ric[k]);
+    pg_funcs(v, c->ric[k].func_mask);
+}
+static const char *ps_help(int i)
+{
+    static char t[32];
+    const pager_cfg_t *c = pager_cfg();
+    if(i == 0) { return "listed = RICs below"; }
+    if(i == 1) { return "auto = both"; }
+    int k = i - 2;
+    if(k >= c->nric) { return "up to 16 RICs"; }
+    if(pager_ric_unreachable(c->ric[k].ric, c->ric[k].func_mask)) { return "RIC 0-7 fn A: no RX"; }
+    char *p = fmt_s(t, "alert "); fmt_s(p, k_palert[c->ric[k].alert <= 5 ? c->ric[k].alert : 1]);
+    return t;
+}
+static void ps_select(int i)
+{
+    const pager_cfg_t *c = pager_cfg();
+    if(i == 0) { choose("SHOW", k_pshow, 2, c->show & 1, set_pshow); return; }
+    if(i == 1) { choose("POLARITY", k_ppol, 3, c->polarity <= 2 ? c->polarity : 0, set_ppol); return; }
+    int k = i - 2;
+    if(k >= c->nric) { memset(&s_re, 0, sizeof s_re); s_re.alert = 1; s_re_i = -1; }
+    else { s_re = c->ric[k]; s_re_i = k; }
+    push(&k_ricedit, 0);
+}
+static bool ps_key(int i, int k)
+{
+    (void)i;
+    if(k == KEY_EXIT && pager_dirty()) {                 /* leaving: edits -> codeplug journal (else settings record) */
+        bool ok = rset_save();
+        pop();
+        ui_popup(ok ? "SAVED" : "NOT SAVED", ok ? "to the codeplug" : "kept in the radio", ok ? C_GREEN : C_ORANGE);
+        return true;
+    }
+    return false;
+}
+static const um_scr_t k_pgset = { "PAGER SETTINGS", ps_count, ps_item, ps_select, ps_key, NULL, ps_help };
+
+/* message list: newest first, then "Delete all", "Settings" and "Receiver info" */
+static int pg_count(void) { return pager_count() + 3; }
 static void pg_item(int i, char *l, char *v)
 {
     int n = pager_count();
     if(i == n) { fmt_s(l, n ? "Delete all" : "(no pages)"); return; }
-    if(i == n + 1) { fmt_s(l, "Receiver info"); return; }
+    if(i == n + 1) { fmt_s(l, "Settings"); char *p = fmt_u(v, pager_cfg()->nric, 1); fmt_s(p, " RICs"); return; }
+    if(i == n + 2) { fmt_s(l, "Receiver info"); return; }
     const pager_msg_t *m = pager_at(i);
     char lb[16];
     char *p = fmt_s(l, (m->flags & PG_UNREAD) ? "*" : " ");
@@ -941,6 +1118,7 @@ static const char *pg_help(int i)
 {
     static char t[32];
     const pager_msg_t *m = pager_at(i);
+    if(i == pager_count() + 1) { return "show, polarity, RICs"; }
     if(!m) { return pager_count() ? "* = mark all read" : "POCSAG on wide FM channels"; }
     char *p = fmt_s(t, pg_type(m->type)); p = fmt_s(p, " F"); p = fmt_u(p, m->func, 1); *p++ = ' ';
     p = fmt_u(p, m->rate, 1);
@@ -951,7 +1129,8 @@ static void pg_select(int i)
 {
     int n = pager_count();
     if(i == n) { if(n) { pager_clear(); ui_popup("DELETED", "all pages", C_ORANGE); } return; }
-    if(i == n + 1) { push(&k_pagerinfo, 0); return; }
+    if(i == n + 1) { push(&k_pgset, 0); return; }
+    if(i == n + 2) { push(&k_pagerinfo, 0); return; }
     s_pv = i; s_pv_kept = pager_stats()->kept; s_pv_top = 0;
     push(&k_pagerview, 0);
 }

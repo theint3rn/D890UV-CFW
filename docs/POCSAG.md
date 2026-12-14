@@ -45,7 +45,18 @@ Front end (`hal/dsp_backend.c fm_rx_poll`): 3:1 average of the 48 kHz ADC sample
 path's 6-sample sum, so no extra accumulation), x4 Hz/count, not clipped, collected in blocks of 64. The
 8 kHz FM audio tap (6:1 average, DC removal, clipped to int16 at +-4.1 kHz) is too slow and too tight for 2400 bit/s,
 so POCSAG has its own. It runs on every wide FM channel (`radio_apply`: `dspb_pocsag(mode == FM && wide)`), like
-APRS; squelch and tone squelch do not apply, and the carrier gate of the digital modes is not in the FM path.
+APRS; tone squelch does not apply, and the carrier gate of the digital modes is not in the FM path.
+
+**Squelch (2026-12-13).** On a normal FM channel with the squelch on (level 1-5), while the carrier squelch is closed
+and the RF chip sees no carrier (`g_dspb_fm_quiet`, set by `radio.c` every 100 ms), the 16 kHz tap only fills a
+256 ms history ring (int16, the exact 3-sample sums); when the gate clears, the history goes into the receiver first,
+then the live samples, so it sees the same unbroken stream from 256 ms before the opening on. The gate clears on the
+first 100 ms poll that sees the carrier, inside the shortest preamble (576 bits at 2400 bit/s = 240 ms); the history is
+the margin for a slower carrier flag. Pages below the squelch on a normal channel are not decoded any more (squelch
+Off or monitor: always decoded, as before). A **pager channel is never gated**: POCSAG runs there with the squelch
+closed, sensitivity unchanged. Same gate for the 8 kHz taps (APRS, signalling, tone squelch). The history rings
+live in the mode arena's vocoder slot (`ARENA_V_FMHIST`, free in FM), so they take no extra RAM. Saves ~3 % CPU on an
+idle FM channel with squelch on (docs/OPTIMIZE.md 2026-12-13).
 
 Per rate (three demodulators in parallel; 2400 bit/s at 16 kHz, 512 and 1200 bit/s at 8 kHz from summed sample pairs;
 each runs over the whole block with its state in registers):
@@ -125,8 +136,9 @@ CPS decision).
 * Codeplug: channel extension record (`cp_chext_t`, section 11), byte 3 `flags` **bit 3** = pager. Only FM channels;
   `channel_mode_defaults` clears it for other modes and forces `wide` on.
 * Effect: RX only (`radio_tx_hz()` = 0, so PTT, SMS and every other TX path refuse), FM audio muted (`g_dspb_fm_mute`
-  forced: no speaker, no MCU audio), squelch ignored by the decoder (it always is). POCSAG itself runs on every wide FM
-  channel, with or without the option; the option is for a channel that is only a pager.
+  forced: no speaker, no MCU audio), squelch ignored by the decoder. POCSAG itself runs on every wide FM channel, with
+  or without the option; on a normal channel with the squelch on it waits for the squelch (quiet gate, above), on a
+  pager channel it always runs. The option is for a channel that is only a pager.
 * `cfw_cps/docs/CODEPLUG.md` lists the bit. CPS (phase 4): channel editor option "Pager channel" (FM), JSON `pager`,
   channel CSV column `pager`; the CPS sets 25 kHz on such a channel and warns when it has a TX frequency.
 
@@ -142,7 +154,10 @@ differs from the defaults; absent, or another version byte = defaults (show all,
 without a valid codeplug) copies it into `pager_cfg_t` and calls `pager_cfg_set()`; out-of-range show / polarity become
 0, RICs are masked to 21 bits, functions to 4 bits, at most 16 entries. CPS side: web CPS page "Pager (POCSAG)" (RIC
 table add / edit / delete / move, CSV import / export `ric,name,functions,alert`), `cfw_cps.py pager FILE`, Python
-`Codeplug.pager`.
+`Codeplug.pager` (CLI also `--add`, `--remove`, `--channel-on N` / `--channel-off N`). Layout changes: new version
+number, bytes 0..3 unchanged, older versions still read (rules in CODEPLUG.md). Radio-side menu edits go into the
+radio edits journal (section 10: `0xE3` = this record, `0xE2` col 1 = channel pager option); the CPS reads them back
+and folds them into section 19 / CHEXT on the next write.
 
 ## Message store and UI (app/pager.c, phase 3)
 
@@ -151,7 +166,8 @@ poll, so it only filters, copies and counts; drawing, the popup and the alert to
 The decoder's own 4-entry queue is left as it is for other users (`pocsag_rx_pop`; its `dropped` counter grows once
 it is full, which does not lose pages for the store).
 
-Settings (interface with the CPS side; `app/cfwcp.c` `cfwcp_apply_pager()` calls `pager_cfg_set()` from codeplug section 19;
+Settings (interface with the CPS side; `app/cfwcp.c` `cfwcp_apply_pager()` calls `pager_cfg_set()` from codeplug section 19,
+or from the radio's own edits in the journal, see "Editing the settings in the radio";
 without a valid codeplug, or with `NULL`: show all, polarity auto, no RICs):
 
 ```c
@@ -195,6 +211,44 @@ UI (theme colours, same list engine as the other menus):
   badge says "PAGER" and the mode area shows "POCSAG pager", the newest page (yellow while unread) and the counts.
 
 Default screens (no pages, no pager channel) are unchanged.
+
+### Editing the settings in the radio
+
+Menu tree (D890UV and D168UV alike):
+
+```
+Menu > Pager                       message list, then "Delete all", "Settings  N RICs", "Receiver info"
+         > Settings  (PAGER SETTINGS)
+             Show          all / listed            (chooser)
+             Polarity      auto / normal / inverted (chooser)
+             <RIC> <name>  functions ("all" or A..D), help line = alert; Menu = edit
+             Add RIC       n/16                     (hidden when 16 are listed)
+               > PAGER RIC  RIC (number entry 0..2097151), Name (multi-tap text entry, 12 characters),
+                            Functions (> FUNCTIONS: All, A..D on / off), Alert (Off, Tone 1..5),
+                            Store, Delete (existing RICs only); Exit = discard
+Menu > Channel settings            FM channels: Pager On / Off (last field; '#' or the knob changes it)
+```
+
+* Store refuses a RIC that is already listed and a 17th RIC. A RIC 0..7 whose functions include A (function 0) is
+  stored with the warning popup "WARNING RIC 0-7 / func A never received" (the all-zero codeword, as the CPS warns);
+  its row's help line repeats it.
+* Pager On sets 25 kHz (a pager channel is always wide, as the CPS sets it); popup "PAGER ON / RX only, muted".
+  The option exists on FM channels only (other modes do not list it, like Bandwidth / CTCSS).
+* Persistence, the same way as the other radio settings (`app/rset.c`):
+  - Pager settings: leaving Settings with changes saves them ("SAVED / to the codeplug"): entry **0xE3** of the radio
+    edits journal (`app/cfwcp.c` `cfwcp_journal_write_pager`) = the whole section 19 `cp_pager_t` record (328 bytes).
+    The radio prefers it to section 19 at boot (`cfwcp_apply_pager`); the CPS decodes it in place of section 19
+    (`cfw_cps/cps/stock.py`, `web/js/stock.js`), so a CPS read shows the radio's edits, and the next CPS write
+    puts them into section 19 (journal empty again).
+  - Pager channel option: journal entry 0xE2 col 1 (row = channel, "0" / "1"), like the TX power (col 0); applied by
+    `channel_load()`, read back by the CPS into the channel's `pager` (CHEXT flags b3 after the next write). Saved
+    with Save now / power off, like the other channel edits.
+  - No journal room (HW=1 builds: no codeplug writes; no / old codeplug) or the journal write failed: "NOT SAVED /
+    kept in the radio"; the settings go into the settings record (`app/radio.c` persist_t, after the overrides:
+    magic "PPGR" + the record cut after the RICs in use) at Save now / power off, and come back at boot. The channel
+    option rides in the record's edits list and channel overrides there. (16 channel overrides + 16 RICs do not fit
+    the 4 KB record: the pager part is then not saved.)
+  - A CPS write (section 19 + empty journal) replaces the radio's edits, as for every other radio setting.
 
 ## Tests
 
@@ -265,6 +319,20 @@ CPU cost (`g_dspb_pocsag_off` toggled in 2 s windows on the same run, wide FM ch
 | 1200 bit/s page playing | 8.03 / 6.45 % | 1.58 % | 7.71 / 6.14 % | 1.57 % |
 
 Budget was < 2 %. The decoder runs on every wide FM channel (pager or not); narrow FM and digital modes do not run it.
+These windows are with the squelch Off (emulator codeplug); with the squelch on and closed, a normal channel's tap is
+gated (above) and costs ~0.
+
+Squelch on (2026-12-13, `pocsag_test.py` section "Squelch on": squelch level 3, chip squelch flag `rf0 SquelchFlag`,
+streams with the preamble right at the carrier start), both radios PASS:
+
+| channel | rate | level | quiet gate before / after the page | pages |
+|---|---|---|---|---|
+| normal | 512 / 1200 / 2400 | strong (D890 -90, D168 -40 dBm) | 1 / 0 | 3 / 3 each |
+| pager | 512 / 1200 / 2400 | -124 and -128 dBm | 0 / 0 (never gated) | 3 / 3 each |
+| normal | 1200 | -128 dBm (below the squelch) | 1 / 1 | 0 / 3 (expected) |
+
+D168 emulator: its RSSI scale puts the stock squelch thresholds (reg 0x49 0xC7..0xCF) near -55 dBm, so the squelch
+opens only above that there (builds before the gate behave the same); hence -40 dBm.
 
 Carrier gate (`gate_test.py`, 8 levels -104 ... -128 dBm, late entry -108 / -116, 4 seeds, POCSAG ELFs): D890 PASS
 (all 8 modes). D168: every cell identical to the pre-POCSAG run (`oc3` ELF), including the one FAIL, DMR start phase
@@ -296,13 +364,25 @@ Phase 3 (message store + UI), delta = this build minus the same variant before p
 RAM is the store (32 x 96 B = 3072 B) plus the settings (328 B). D168 free RAM in the tightest build (EMU=1 DEBUG=1):
 70440 B (rule: >= 64 KB).
 
+Pager settings in the radio (menus, journal 0xE3 / 0xE2 col 1, settings-record fallback): about +4.1 KB flash and
++642 B RAM on both radios (sum of the changed objects; the totals below also hold other workers' changes). All 22
+builds 0 warnings; default build totals: D890 flash 291740 / RAM 352148, D168 flash 283992 / RAM 212008. D168 free
+RAM in the tightest build (EMU=1 DEBUG=1): 69816 B.
+
 ### Pager store and UI (`python3 cfw/tools/pager_test.py --radio d890|d168`)
 
 | part | checks | D890 | D168 |
 |---|---|---|---|
 | ui: store order, listed flag, popup "PAGE", alert tone, backlight on, "PG" icon, list, detail, delete, info page, `*` read all, pager channel badge | 13 | 13/13 | 13/13 |
 | filter: listed only + function mask (1 kept, 2 filtered); polarity normal vs inverted stream (0 kept); polarity inverted (3 kept, INV) | 3 | 3/3 | 3/3 |
-| ring: 36 pages -> 32 kept, 4 overwritten, newest cut to 79 chars (CUT), list header "PAGER 1/34" | 3 | 3/3 | 3/3 |
+| ring: 36 pages -> 32 kept, 4 overwritten, newest cut to 79 chars (CUT), list header "PAGER 1/35" (32 pages + Delete all, Settings, Receiver info) | 3 | 3/3 | 3/3 |
+
+| edit (codeplug loaded): Settings menu (Show listed, Polarity normal), RIC editor (RIC, name by multi-tap, functions, alert), RIC 0-7 warning, Delete, channel Pager On, save to the journal, radio state, CPS read-back (section 19 + channel 1 pager), power cycle, CPS read again, CPS write back | 17 | 17/17 | 17/17 |
+| blob (no codeplug): same edits on the built-in channels, "NOT SAVED / kept in the radio", Save now, power cycle: settings and channel Pager kept (settings record) | 12 | 12/12 | 12/12 |
+
+Screens of the settings menus: `cfw/screens/pager_settings_d890.png`, `cfw/screens/pager_settings_d168.png`
+(Settings empty, name entry, functions, RIC editor, settings list, "SAVED", channel Pager On, main screen after the
+power cycle).
 
 Screens: `cfw/screens/pager_d890.png`, `cfw/screens/pager_d168.png` (popup, main with PG, list, detail, after delete,
 info, pager channel). Regression on both radios: features, stockfx, arena, pocsag_test PASS; theme_test "default"

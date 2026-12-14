@@ -31,4 +31,8 @@ void     dspb_fm_poll(void);                                           /* main l
 void     dspb_fm_set_source(float (*src)(void));   /* FM TX audio source (deviation Hz per 48 kHz sample), NULL = test tone */
 float    dsp_sinf(float x);
 extern volatile bool g_dspb_fm_mute;         /* FM squelch closed: no recovered audio */
+/* FM: carrier squelch closed and no carrier (app/radio.c, 100 ms; never on a pager channel or with the squelch off /
+ * monitor): the audio taps (APRS, signalling, tone squelch, POCSAG) only fill a 256 ms history, replayed into them when
+ * it clears, so they see the same unbroken stream from 256 ms before the opening on (docs/OPTIMIZE.md 2026-12-13) */
+extern volatile bool g_dspb_fm_quiet;
 #endif

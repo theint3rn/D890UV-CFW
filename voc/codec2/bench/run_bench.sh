@@ -10,7 +10,7 @@ OUT=${OUT:-$C2/build/bench}
 RENODE=${RENODE:-$HOME/.local/opt/renode_1.17.0-portable/renode}
 mkdir -p "$OUT"
 UP="codec2.c codec2_fft.c interp.c lpc.c lsp.c nlp.c phase.c postfilter.c quantise.c sine.c pack.c"
-if [ "${FFT:-c2}" = kiss ]; then UP="$UP kiss_fft.c kiss_fftr.c"; FFTDEF=""; FFTSRC=""; else FFTDEF="-DCFW_C2_FFT"; FFTSRC="$C2/c2_fft.c"; fi
+if [ "${FFT:-c2}" = kiss ]; then UP="$UP kiss_fft.c kiss_fftr.c"; FFTDEF=""; FFTSRC=""; else FFTDEF="-DCFW_C2_FFT -DCFW_C2_FAST"; FFTSRC="$C2/c2_fft.c"; fi
 for cpu in m33 m4; do
   if [ $cpu = m33 ]; then ARCH="-mcpu=cortex-m33 -mfpu=fpv5-sp-d16"; CT=cortex-m33; else ARCH="-mcpu=cortex-m4 -mfpu=fpv4-sp-d16"; CT=cortex-m4; fi
   sed "s/cortex-m33/$CT/" "$IB/bench.repl" > "$OUT/bench_$cpu.repl"

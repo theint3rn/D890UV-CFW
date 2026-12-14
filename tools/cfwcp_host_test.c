@@ -63,3 +63,8 @@ int main(int argc, char **argv)
     fclose(f);
     return k == ne ? 0 : 1;
 }
+
+/* app/pager.c is not linked on the host: cfwcp_apply_pager() hands the codeplug pager settings to this stub */
+#include "pager.h"
+void pager_cfg_set(const pager_cfg_t *c) { (void)c; }
+struct cp_pager *pager_rec_buf(void) { static cp_pager_t r; return &r; }   /* app/pager.c scratch record */

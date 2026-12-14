@@ -183,6 +183,8 @@ bool channel_load(int i, channel_t *out)
     else { *out = k_builtin[i - s_ncp]; out->src = CH_SRC_BUILTIN; out->scanlist = 0xFF; }
 power:
     rset_channel_power(i, &out->power);           /* TX power edited in the radio menu (codeplug journal) */
+    bool pg;
+    if(rset_channel_pager(i, &pg)) { out->pager = pg && out->mode == CFW_MODE_FM; if(out->pager) { out->wide = true; } }
     return true;
 }
 

@@ -27,6 +27,19 @@ typedef struct {
 } pager_cfg_t;
 
 void pager_cfg_set(const pager_cfg_t *c);     /* copy; NULL = defaults. Applies to messages received from now on */
+/* radio menu edits (Menu > Pager > Settings). Persisted like the other radio settings: into the codeplug's radio edits
+ * journal (entry 0xE3 = section 19 record, read back by the CPS; app/rset.c rset_save), or, without journal room
+ * (HW=1 builds, no / old codeplug), into the settings record (app/radio.c). pager_cfg_set() (CPS write, boot) forgets
+ * the edit state. */
+void pager_cfg_edit(const pager_cfg_t *c);    /* pager_cfg_set + mark edited (dirty until saved) */
+bool pager_dirty(void);                       /* edited since the last journal write */
+bool pager_edited(void);                      /* settings in force come from radio edits (settings record keeps them) */
+void pager_saved(void);                       /* rset_save wrote the journal */
+struct cp_pager;
+void pager_to_record(struct cp_pager *r);     /* settings -> section 19 record (app/cfwcp.h cp_pager_t) */
+void pager_from_record(const struct cp_pager *r, bool edited);   /* record -> settings (cfwcp_apply_pager, settings record) */
+struct cp_pager *pager_rec_buf(void);         /* one shared scratch record (cfwcp / rset / radio) */
+bool pager_ric_unreachable(uint32_t ric, uint8_t func_mask);    /* RIC 0..7 with function 0: all-zero codeword */
 const pager_cfg_t *pager_cfg(void);
 const pager_ric_t *pager_find(uint32_t ric);  /* listed entry for this RIC (first match), NULL = not listed */
 

@@ -40,6 +40,8 @@ uint8_t  rset_key(int slot);
 void     rset_set_key(int slot, uint8_t fn);
 bool     rset_channel_power(int ch, uint8_t *power);   /* radio edit of a channel's TX power */
 void     rset_set_channel_power(int ch, uint8_t power);
+bool     rset_channel_pager(int ch, bool *on);       /* radio edit of a channel's pager option (FM) */
+void     rset_set_channel_pager(int ch, bool on);
 bool     rset_dirty(void);
 bool     rset_save(void);                     /* journal (or false: caller persists the edits in the settings blob) */
 bool     rset_in_codeplug(void);              /* edits go into the codeplug journal */

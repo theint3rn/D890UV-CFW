@@ -238,6 +238,13 @@ size_t m17_puncture(const uint8_t *in, size_t n, const uint8_t *p, size_t plen, 
 
 #define VIT_MAX 244u
 
+/* Expected code bits (G1 << 1 | G2) of the branch with register r = state << 1 | input, r = 0..31:
+ * par5(r & G1) << 1 | par5(r & G2) (checked against par5 in tests/test_m17.c). */
+const uint8_t m17_vit_out[32] = {0, 3, 1, 2, 1, 2, 0, 3, 2, 1, 3, 0, 3, 0, 2, 1, 3, 0, 2, 1, 2, 1, 3, 0, 1, 2, 0, 3, 0, 3, 1, 2};
+
+/* Soft Viterbi over the punctured K=5 code. Per step and new state ns the two predecessors are ns >> 1 (x = 0) and
+ * (ns >> 1) | 8 (x = 1), their registers ns and ns | 16. Same decisions as the straightforward form it replaced
+ * (2026-12-13, ~10x fewer instructions): unreached states (metric INF) are skipped, x = 0 wins ties. */
 int m17_viterbi_punct(const uint8_t *soft, size_t nsoft, const uint8_t *p, size_t plen, size_t n, uint8_t *out)
 {
     if (n > VIT_MAX)
@@ -248,39 +255,55 @@ int m17_viterbi_punct(const uint8_t *soft, size_t nsoft, const uint8_t *p, size_
     for (int s = 0; s < 16; s++)
         m[s] = INF;
     m[0] = 0;
-    size_t k = 0, ci = 0;
+    size_t k = 0, pi = 0;
     for (size_t t = 0; t < n; t++) {
-        int have[2];
         unsigned v[2];
-        for (int j = 0; j < 2; j++, ci++) {
-            have[j] = p[ci % plen] != 0;
-            v[j] = 128;
-            if (have[j])
-                v[j] = k < nsoft ? soft[k++] : 128u;
+        bool have[2];
+        for (int j = 0; j < 2; j++) {
+            have[j] = p[pi] != 0;
+            if (++pi == plen)
+                pi = 0;
+            v[j] = have[j] ? (k < nsoft ? soft[k++] : 128u) : 0u;
         }
+        /* branch metric by expected bits e = (e1 << 1) | e2 */
+        uint32_t c1[2] = {have[0] ? v[0] : 0u, have[0] ? 255u - v[0] : 0u};
+        uint32_t c2[2] = {have[1] ? v[1] : 0u, have[1] ? 255u - v[1] : 0u};
+        uint32_t bmt[4] = {c1[0] + c2[0], c1[0] + c2[1], c1[1] + c2[0], c1[1] + c2[1]};
         uint16_t d = 0;
-        for (unsigned ns = 0; ns < 16; ns++) {
-            unsigned b = ns & 1u;
-            uint32_t best = INF;
-            unsigned bx = 0;
-            for (unsigned x = 0; x < 2; x++) {
-                unsigned ps = (ns >> 1) | (x << 3);
-                if (m[ps] >= INF)
-                    continue;
-                unsigned r = ((ps << 1) | b) & 0x1Fu;
-                uint32_t bm = 0;
-                if (have[0])
-                    bm += par5(r & G1) ? 255u - v[0] : v[0];
-                if (have[1])
-                    bm += par5(r & G2) ? 255u - v[1] : v[1];
-                if (m[ps] + bm < best) {
-                    best = m[ps] + bm;
-                    bx = x;
+        if (t < 4) { /* states not reached yet carry INF */
+            for (unsigned ns = 0; ns < 16; ns++) {
+                uint32_t m0 = m[ns >> 1], m1 = m[(ns >> 1) | 8u];
+                uint32_t a0 = m0 < INF ? m0 + bmt[m17_vit_out[ns]] : INF;
+                uint32_t a1 = m1 < INF ? m1 + bmt[m17_vit_out[ns | 16u]] : INF;
+                if (a1 < a0) {
+                    nm[ns] = a1;
+                    d |= (uint16_t)(1u << ns);
+                } else {
+                    nm[ns] = a0;
                 }
             }
-            nm[ns] = best;
-            if (bx)
-                d |= (uint16_t)(1u << ns);
+        } else {
+            /* all 16 reached: butterflies. D^0 and D^4 are in both generators, so with e = out(2j):
+             * out(2j | 16) = out(2j + 1) = e ^ 3 and out(2j + 1 | 16) = e (same sums as above) */
+            for (unsigned j = 0; j < 8; j++) {
+                const unsigned e = m17_vit_out[2u * j];
+                const uint32_t m0 = m[j], m1 = m[j + 8u], be = bmt[e], bn = bmt[e ^ 3u];
+                uint32_t a0 = m0 + be, a1 = m1 + bn;
+                if (a1 < a0) {
+                    nm[2u * j] = a1;
+                    d |= (uint16_t)(1u << (2u * j));
+                } else {
+                    nm[2u * j] = a0;
+                }
+                a0 = m0 + bn;
+                a1 = m1 + be;
+                if (a1 < a0) {
+                    nm[2u * j + 1u] = a1;
+                    d |= (uint16_t)(2u << (2u * j));
+                } else {
+                    nm[2u * j + 1u] = a0;
+                }
+            }
         }
         dec[t] = d;
         memcpy(m, nm, sizeof m);

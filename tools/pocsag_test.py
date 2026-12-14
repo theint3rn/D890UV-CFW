@@ -7,6 +7,8 @@ the wide FM built-in channel 2M CALL; the cfw's POCSAG receiver (app/pocsag_rx.c
 
 1. function, strong signal (-90 dBm): each rate, normal and inverted polarity, 3 pagers (numeric, alpha, alpha);
 2. pager channel option (g_dbg_pager): still decodes, FM audio muted (g_dspb_fm_mute), PTT gives no TX;
+   squelch on (level 3, chip squelch flag): a normal channel's taps wait for the squelch (quiet gate) and still decode
+   every rate from the 256 ms history; the pager channel is never gated (decodes at -124 / -128 dBm with it closed);
 3. sensitivity: each rate x level x seed with the weak-signal model (analog CnrFloorDbm -121, as gate_test.py),
    pages decoded exactly / sent;
 4. CPU: FM channel, no signal, POCSAG tap on vs off (g_dspb_pocsag_off), 2 s windows (opt_perf.py method), and with a
@@ -94,6 +96,32 @@ def rx_run(radio, elf, syms, rate, inv, dbm, seed, tag, extra=(), name=None):
     return dict(rate=rate, inv=inv, dbm=dbm, seed=seed, stats=stats, msgs=msgs, ok=score(msgs) if stats else None)
 
 
+def sq_run(radio, elf, syms, rate, dbm, pager, tag):
+    """squelch level 3 with the chip's squelch flag (rf0 SquelchFlag): on a normal channel the FM taps are gated
+    (g_dspb_fm_quiet) until the squelch opens and then get 256 ms of history; a pager channel is never gated"""
+    d = os.path.join(OP.RADIO[radio]["emu"], "out", "pocsag_streams%s" % tag)
+    os.makedirs(d, exist_ok=True)
+    cap = os.path.join(d, "pg_%d_norm_nolead.adc16" % rate)     # preamble right at the carrier start: the squelch
+    if not os.path.exists(cap):                                 # opens ~0.3 s later, inside the 2400 bit/s preamble
+        x, _ = E.build(PAGES, rate, False, lead=0.0, tail=0.3)
+        E.to_adc16(x).tofile(cap)
+    dur = os.path.getsize(cap) / 2 / 48000.0
+    ch = OP.RADIO[radio]["first"] + OP.SIMPLEX["fm"]
+    name = "pocsag_%s%s_sq_%s_%d_%d" % (radio, tag, "pager" if pager else "normal", rate, -dbm)
+    q = syms["g_dspb_fm_quiet"]
+    st = OP.keys(ch) + ["0|sysbus WriteByte 0x%08X 3" % syms["s_val"], "0|rf0 SquelchFlag true"]
+    if pager:
+        st.append("0|sysbus WriteWord 0x%08X 1" % syms["g_dbg_pager"])
+    if dbm < -95:
+        st += ["0|analog CnrFloorDbm %d" % CNR_FLOOR, "0|analog NoiseSeed 1"]
+    st += ["0|analog StreamGate true", "0.5|shot", "0|sysbus ReadBytes 0x%08X 1" % q, "0|rf0 SignalHere %d" % dbm,
+           "0|analog Stream @%s 48000" % cap, "%.2f|shot" % (dur + 0.4), "0|sysbus ReadBytes 0x%08X 1" % q] + reads(syms)
+    _, out = OP.run(radio, elf, name, st, seconds=4.0)
+    qv = [int(v, 16) for v in re.findall(r"> sysbus ReadBytes 0x%08X 1\n\s*\[?\s*0x([0-9A-Fa-f]{2})" % q, out)]
+    stats, msgs = parse(out, syms)
+    return dict(rate=rate, dbm=dbm, pager=pager, quiet=qv, ok=score(msgs) if stats else None, msgs=msgs)
+
+
 def pager_run(radio, elf, syms, tag, pager=True):
     """pager option on 2M CALL: decodes, audio muted, PTT does nothing (pager=False: the control run, PTT transmits)"""
     cap, dur = stream(radio, 1200, False, tag)
@@ -146,11 +174,14 @@ def cpu_run(radio, elf, syms, tag):
     st += ["0|sysbus WriteByte 0x%08X 0" % off, "0|analog StreamGate true", "0|rf0 SignalHere -90",
            "0|analog Stream @%s 48000" % cap, "0.6|shot"] + P() + ["2.0|shot"] + P()
     st += ["0|sysbus WriteByte 0x%08X 1" % off, "0.1|shot"] + P() + ["1.0|shot"] + P()
-    _, out = OP.run(radio, elf, "pocsag_%s%s_cpu" % (radio, tag), st, seconds=4.0)
+    name = "pocsag_%s%s_cpu" % (radio, tag)
+    _, out = OP.run(radio, elf, name, st, seconds=4.0, need=8)
     m = re.search(r"> cpu PerformanceInMips\n0x([0-9A-Fa-f]+)", out)
     mips = int(m.group(1), 16) if m else 100
-    pr = OP.parse_probes(out)
-    if len(pr) < 8:
+    try:
+        pr = OP.need_probes(out, 8, name)
+    except OP.EmuError as e:
+        print("CPU run failed: %s" % e, file=sys.stderr)
         return None
     w = [OP.window(pr[2 * i], pr[2 * i + 1], mips) for i in range(4)]
     return dict(idle_on=w[0]["cpu_pct"], idle_off=w[1]["cpu_pct"], sig_on=w[2]["cpu_pct"], sig_off=w[3]["cpu_pct"])
@@ -211,6 +242,27 @@ def main():
         lines.append("| PTT: TX samples captured | %d | %s |" % (p["tx_samples"], "PASS" if p["tx_samples"] < 100 else "FAIL"))
         lines.append("| control, pager off: TX samples / pages decoded | %d / %s | %s |" % (
             c0["tx_samples"], c0["ok"], "PASS" if c0["tx_samples"] > 1000 else "FAIL"))
+        if "g_dspb_fm_quiet" in syms and "s_val" in syms:
+            # strong page: -90 dBm; D168 emulator: its RSSI scale puts the stock squelch thresholds (reg 0x49 0xC7..0xCF)
+            # near -55 dBm, so the squelch opens only above that there (the same with builds before the gate)
+            strong = -90 if a.radio == "d890" else -40
+            sq = [ex.submit(sq_run, a.radio, elf, syms, r, strong, False, a.tag) for r in (512, 1200, 2400)]
+            sq += [ex.submit(sq_run, a.radio, elf, syms, r, L, True, a.tag) for r in (512, 1200, 2400) for L in (-124, -128)]
+            sq += [ex.submit(sq_run, a.radio, elf, syms, 1200, -128, False, a.tag)]
+            lines.append("\n## Squelch on (level 3, chip squelch flag `rf0 SquelchFlag`): quiet gate + 256 ms history\n")
+            lines.append("| channel | rate | level | gate before / after the page (g_dspb_fm_quiet) | pages decoded | result |")
+            lines.append("|---|---|---|---|---|---|")
+            for j in sq:
+                r = j.result()
+                info = not r["pager"] and r["dbm"] < -110          # below the squelch on a normal channel: not expected
+                if r["pager"]:
+                    ok = r["ok"] == len(PAGES) and r["quiet"] == [0, 0]
+                else:
+                    ok = info or (r["ok"] == len(PAGES) and r["quiet"][:1] == [1])
+                ok_all &= ok
+                lines.append("| %s | %d | %d dBm | %s | %s / %d | %s |" % (
+                    "pager" if r["pager"] else "normal", r["rate"], r["dbm"], r["quiet"], r["ok"], len(PAGES),
+                    "info (below the squelch)" if info else "PASS" if ok else "FAIL"))
         if not a.skip_sens:
             levels = [int(x) for x in a.levels.split(",")]
             cells = {}

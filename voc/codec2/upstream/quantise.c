@@ -25,6 +25,9 @@
 */
 
 #include "quantise.h"
+#if defined(CFW_C2_FAST) /* CFW_C2_FAST */
+#include "c2_fastmath.h"
+#endif
 
 #include <assert.h>
 #include <ctype.h>
@@ -336,6 +339,16 @@ void lpc_post_filter(codec2_fftr_cfg fftr_fwd_cfg, float Pw[], float ak[],
 
   /* Determine weighting filter spectrum W(exp(jw)) ---------------*/
 
+#if defined(CFW_C2_FAST) && defined(CFW_C2_FFT) /* CFW_C2_FAST: only order + 1 non-zero inputs (c2_fft.c) */
+  x[0] = ak[0];
+  coeff = gamma;
+  for (i = 1; i <= order; i++) {
+    x[i] = ak[i] * coeff;
+    coeff *= gamma;
+  }
+  c2fftr_lpc(x, order + 1, Ww);
+  (void)fftr_fwd_cfg;
+#else
   for (i = 0; i < FFT_ENC; i++) {
     x[i] = 0.0;
   }
@@ -347,6 +360,7 @@ void lpc_post_filter(codec2_fftr_cfg fftr_fwd_cfg, float Pw[], float ak[],
     coeff *= gamma;
   }
   codec2_fftr(fftr_fwd_cfg, x, Ww);
+#endif
 
   PROFILE_SAMPLE_AND_LOG(tfft2, taw, "        fft2");
 
@@ -386,11 +400,19 @@ void lpc_post_filter(codec2_fftr_cfg fftr_fwd_cfg, float Pw[], float ak[],
 #endif
 
   e_after = 1E-4;
+#if defined(CFW_C2_FAST) /* CFW_C2_FAST: Pfw^2 = Rw^(2 beta) by c2_fastmath.h (newlib powf: ~6 % CPU on M17 RX) */
+  for (i = 0; i < FFT_ENC / 2; i++) {
+    Pw[i] *= c2_powf_pos(Rw[i], 2.0f * beta);
+    e_after += Pw[i];
+  }
+  (void)Pfw;
+#else
   for (i = 0; i < FFT_ENC / 2; i++) {
     Pfw = powf(Rw[i], beta);
     Pw[i] *= Pfw * Pfw;
     e_after += Pw[i];
   }
+#endif
   gain = e_before / e_after;
 
   /* apply gain factor to normalise energy, and LPC Energy */
@@ -446,6 +468,9 @@ void aks_to_M2(codec2_fftr_cfg fftr_fwd_cfg, float ak[], /* LPC's */
   r = TWO_PI / (FFT_ENC);
 
   /* Determine DFT of A(exp(jw)) --------------------------------------------*/
+#if defined(CFW_C2_FAST) && defined(CFW_C2_FFT) /* CFW_C2_FAST: only order + 1 non-zero inputs (c2_fft.c) */
+  c2fftr_lpc(ak, order + 1, Aw);
+#else
   {
     float a[FFT_ENC]; /* input to FFT for power spectrum */
 
@@ -456,6 +481,7 @@ void aks_to_M2(codec2_fftr_cfg fftr_fwd_cfg, float ak[], /* LPC's */
     for (i = 0; i <= order; i++) a[i] = ak[i];
     codec2_fftr(fftr_fwd_cfg, a, Aw);
   }
+#endif
   PROFILE_SAMPLE_AND_LOG(tfft, tstart, "      fft");
 
   /* Determine power spectrum P(w) = E/(A(exp(jw))^2 ------------------------*/

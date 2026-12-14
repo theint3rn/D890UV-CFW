@@ -11,6 +11,7 @@
 #include "dsp_mod.h"
 #include "dsp_backend.h"
 #include "voice.h"
+#include "mode_arena.h"
 
 static dsp_demod_t s_d;
 /* debug / emulator: last demodulated symbols (ring) */
@@ -326,33 +327,52 @@ void dspb_poll_load(void) { load_update(); }
 
 /* ---------------- FM (analog) through the MCU: test path ----------------
  * RX: ADC1 ch1 (discriminator) -> 6:1 average (8 kHz) -> DC removal -> voice_rx_pcm (g_emu_pcm + tone meter), only
- *     while the audio is above a noise threshold (no squelch on the MCU side yet).
+ *     while the audio is above a noise threshold and the squelch is open (g_dspb_fm_mute). The decoder taps (APRS,
+ *     signalling, tone squelch, POCSAG) run on every sample, except while g_dspb_fm_quiet (squelch on, closed, no
+ *     carrier, not a pager channel): then they get a 256 ms history when it clears.
  * TX: a test tone (and the channel's CTCSS) as FM deviation on the DAC baseband, like the digital modes. On a real
  *     radio FM audio goes mic -> RF chip; this DAC path is for the emulator tone test only (unverified, dummy load). */
 static bool s_fm_rx, s_fm_tx;
 volatile bool g_dspb_fm_mute;            /* FM squelch closed (app/radio.c): recovered audio not passed on */
 static uint32_t s_fm_rd;
-static float s_fm_dc, s_fm_acc, s_fm_ph, s_fm_ct_ph;
-static uint8_t s_fm_n;
+static float s_fm_dc, s_fm_ph, s_fm_ct_ph;
+static int32_t s_fm_tri, s_fm_six;      /* integer sums (exact): current 3-sample group, current 6-sample group */
+static uint8_t s_fm_n3, s_fm_half;      /* samples in the 3-group (0..2); 3-groups done in the 6-group (0..1) */
 static uint16_t s_fm_tone, s_fm_ctcss;
 
 static bool s_pg_on;                     /* POCSAG tap on (wide FM channel) */
 volatile bool g_dspb_pocsag_off;         /* test switch (CPU cost measurement): POCSAG tap off */
-static float s_pg_half;                  /* s_fm_acc after the first 3 of the 6 samples */
 static float s_pg_buf[64];
 static uint8_t s_pg_nb;
+
+/* quiet gate (g_dspb_fm_quiet): history rings, 256 ms; the 3-sample sums fit int16 exactly (|sum| <= 6144) */
+volatile bool g_dspb_fm_quiet;
+#define FMH8  2048u                      /* 8 kHz audio taps */
+#define FMH16 4096u                      /* 16 kHz POCSAG tap */
+#ifdef CFW_MODE_ARENA                     /* in the V slot (no vocoder in FM): hal/mode_arena.h ARENA_V_FMHIST */
+#define FMH_SEC __attribute__((section(".bss.arena_fmh")))
+#else
+#define FMH_SEC
+#endif
+static int16_t s_h8[FMH8] FMH_SEC, s_h16[FMH16] FMH_SEC;
+static uint16_t s_h8w, s_h8n, s_h16w, s_h16n;
+static bool s_fm_quiet;                  /* the gate as fm_rx_poll last applied it */
+
+static void fm_hist_clear(void) { s_h8w = s_h8n = s_h16w = s_h16n = 0; }
 
 void dspb_fm_rx(bool on)
 {
     s_fm_rx = on;
     s_fm_rd = adc_write_frame();
-    s_fm_acc = 0; s_fm_n = 0;
-    s_pg_half = 0; s_pg_nb = 0;
+    s_fm_tri = 0; s_fm_six = 0; s_fm_n3 = 0; s_fm_half = 0;
+    s_pg_nb = 0;
+    fm_hist_clear();
 }
 
 /* POCSAG tap (app/pocsag_rx.c): its own 16 kHz stream, 3:1 average of the 48 kHz discriminator samples in Hz, not
  * clipped and without the 8 kHz path's 6:1 average (too slow for 2400 bit/s) or DC removal (the receiver tracks its
- * levels). Squelch and carrier gate do not apply (the digital-mode gate is not in the FM path). Weak default = none. */
+ * levels). Tone squelch and the digital-mode carrier gate do not apply; the quiet gate does (g_dspb_fm_quiet,
+ * never on a pager channel). Weak default = none. */
 __attribute__((weak)) void pocsag_rx_block(const float *hz, unsigned n) { (void)hz; (void)n; }
 __attribute__((weak)) void pocsag_rx_reset(void) {}
 void dspb_pocsag(bool on)
@@ -360,46 +380,101 @@ void dspb_pocsag(bool on)
     if(on && !s_pg_on) { pocsag_rx_reset(); }
     s_pg_on = on;
     s_pg_nb = 0;
+    s_h16w = s_h16n = 0;
 }
 
-/* analog FM audio tap (8 kHz, every sample, squelch ignored): app/aprs_rx.c AFSK receiver; weak default = none */
+/* analog FM audio tap (8 kHz, every sample but for the quiet gate, mute ignored): app/aprs_rx.c AFSK receiver;
+ * weak default = none */
 __attribute__((weak)) void aprs_rx_sample(int16_t x) { (void)x; }
 /* same tap for the analog signalling decoders (app/sig_dec.c) */
 __attribute__((weak)) void sig_rx_sample(int16_t x) { (void)x; }
 /* same tap for the tone squelch / NOAA alert decoders (app/stockfx.c) */
 __attribute__((weak)) void tone_rx_sample(int16_t x) { (void)x; }
 
+/* 48 kHz discriminator samples -> 16 kHz POCSAG tap (3-sample sums) and 8 kHz audio (6-sample sums). The sums are
+ * integers (12-bit samples), exact, so every float below equals the float-sum version it replaced (2026-12-13: per
+ * 48 kHz sample one load and one add instead of a float conversion, a ring modulo check and two flag tests). */
 static void fm_rx_poll(void)
 {
     static int16_t pcm[256];
     uint32_t w = adc_write_frame(), np = 0;
     const volatile uint16_t *ring = adc_ring();
-    float lvl = 0;
-    while(s_fm_rd != w) {
-        float v = (float)ring[ADC_FRAME_CH * s_fm_rd] - 2048.0f;
-        if(++s_fm_rd == ADC_RING_FRAMES) { s_fm_rd = 0; }     /* (was a modulo per 48 kHz sample) */
-        s_fm_acc += v;
-        uint8_t n6 = ++s_fm_n;
-        if((n6 == 3 || n6 == 6) && s_pg_on && !g_dspb_pocsag_off) {   /* POCSAG: halves of the 6-sample sum, 16 kHz */
-            s_pg_buf[s_pg_nb++] = (s_fm_acc - s_pg_half) * (4.0f / 3.0f);   /* 4 Hz per count, 3-sample mean */
-            s_pg_half = n6 == 3 ? s_fm_acc : 0.0f;
-            if(s_pg_nb == sizeof s_pg_buf / sizeof s_pg_buf[0]) { pocsag_rx_block(s_pg_buf, s_pg_nb); s_pg_nb = 0; }
+    const bool pg = s_pg_on && !g_dspb_pocsag_off;
+    const bool quiet = g_dspb_fm_quiet;
+#ifdef CFW_MODE_ARENA
+    if(quiet && arena_voc_use(ARENA_V_FMHIST)) { fm_hist_clear(); }   /* slot just handed over (zeroed) */
+    const bool own = arena_voc_owner() == ARENA_V_FMHIST;            /* else: no history kept */
+    if(!own) { fm_hist_clear(); }
+#else
+    const bool own = true;
+#endif
+    if(s_fm_quiet && !quiet) {                     /* gate opened: the taps first get the last 256 ms */
+        for(uint16_t k = 0, i = (uint16_t)((s_h8w + FMH8 - s_h8n) % FMH8); k < s_h8n; k++, i = (uint16_t)((i + 1u) % FMH8)) {
+            aprs_rx_sample(s_h8[i]);
+            sig_rx_sample(s_h8[i]);
+            tone_rx_sample(s_h8[i]);
         }
-        if(n6 < 6) { continue; }
-        float x = s_fm_acc / 6.0f;
-        s_fm_acc = 0; s_fm_n = 0;
-        s_fm_dc += 0.002f * (x - s_fm_dc);
-        float y = (x - s_fm_dc) * 32.0f;                 /* 0.25 count/Hz -> 1 kHz deviation = 8000 */
-        lvl += y * y;
-        pcm[np++] = (int16_t)(y > 32767 ? 32767 : y < -32768 ? -32768 : y);
-        aprs_rx_sample(pcm[np - 1]);
-        sig_rx_sample(pcm[np - 1]);
-        tone_rx_sample(pcm[np - 1]);
-        if(np == sizeof pcm / sizeof pcm[0]) {
-            if(lvl / (float)np > 1e5f && !g_dspb_fm_mute) { voice_rx_pcm(pcm, np); }   /* > ~40 Hz rms deviation */
-            np = 0; lvl = 0;
+        if(pg) {
+            for(uint16_t k = 0, i = (uint16_t)((s_h16w + FMH16 - s_h16n) % FMH16); k < s_h16n; k++, i = (uint16_t)((i + 1u) % FMH16)) {
+                s_pg_buf[s_pg_nb++] = (float)s_h16[i] * (4.0f / 3.0f);
+                if(s_pg_nb == sizeof s_pg_buf / sizeof s_pg_buf[0]) { pocsag_rx_block(s_pg_buf, s_pg_nb); s_pg_nb = 0; }
+            }
         }
+        fm_hist_clear();
     }
+    s_fm_quiet = quiet;
+    float lvl = 0;
+    int32_t tri = s_fm_tri, six = s_fm_six;
+    unsigned n3 = s_fm_n3, half = s_fm_half;
+    while(s_fm_rd != w) {
+        uint32_t end = w > s_fm_rd ? w : ADC_RING_FRAMES;
+        const volatile uint16_t *p = ring + ADC_FRAME_CH * s_fm_rd;
+        for(uint32_t i = s_fm_rd; i < end; i++, p += ADC_FRAME_CH) {
+            tri += *p;
+            if(++n3 < 3u) { continue; }
+            n3 = 0;
+            int32_t t3 = tri - 3 * 2048;                  /* 3-sample sum, centred */
+            tri = 0;
+            if(pg) {                                      /* POCSAG: 16 kHz, Hz (4 Hz per count, 3-sample mean) */
+                if(quiet) {
+                    if(own) {
+                        s_h16[s_h16w] = (int16_t)t3;
+                        s_h16w = (uint16_t)(s_h16w + 1u == FMH16 ? 0u : s_h16w + 1u);
+                        if(s_h16n < FMH16) { s_h16n++; }
+                    }
+                } else {
+                    s_pg_buf[s_pg_nb++] = (float)t3 * (4.0f / 3.0f);
+                    if(s_pg_nb == sizeof s_pg_buf / sizeof s_pg_buf[0]) { pocsag_rx_block(s_pg_buf, s_pg_nb); s_pg_nb = 0; }
+                }
+            }
+            six += t3;
+            if(!half) { half = 1; continue; }
+            half = 0;
+            float x = (float)six / 6.0f;
+            six = 0;
+            s_fm_dc += 0.002f * (x - s_fm_dc);
+            float y = (x - s_fm_dc) * 32.0f;              /* 0.25 count/Hz -> 1 kHz deviation = 8000 */
+            lvl += y * y;
+            pcm[np++] = (int16_t)(y > 32767 ? 32767 : y < -32768 ? -32768 : y);
+            if(quiet) {
+                if(own) {
+                    s_h8[s_h8w] = pcm[np - 1];
+                    s_h8w = (uint16_t)(s_h8w + 1u == FMH8 ? 0u : s_h8w + 1u);
+                    if(s_h8n < FMH8) { s_h8n++; }
+                }
+            } else {
+                aprs_rx_sample(pcm[np - 1]);
+                sig_rx_sample(pcm[np - 1]);
+                tone_rx_sample(pcm[np - 1]);
+            }
+            if(np == sizeof pcm / sizeof pcm[0]) {
+                if(lvl / (float)np > 1e5f && !g_dspb_fm_mute) { voice_rx_pcm(pcm, np); }   /* > ~40 Hz rms deviation */
+                np = 0; lvl = 0;
+            }
+        }
+        s_fm_rd = end == ADC_RING_FRAMES ? 0 : end;
+    }
+    s_fm_tri = tri; s_fm_six = six; s_fm_n3 = (uint8_t)n3; s_fm_half = (uint8_t)half;
     if(np && lvl / (float)np > 1e5f && !g_dspb_fm_mute) { voice_rx_pcm(pcm, np); }
     if(s_pg_nb) { pocsag_rx_block(s_pg_buf, s_pg_nb); s_pg_nb = 0; }
 }

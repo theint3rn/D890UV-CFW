@@ -51,7 +51,9 @@ def probe(perf, tag):
     return [s + "" for s in st], tag
 
 
-def run(radio, elf, name, steps, seconds=4.0):
+def run(radio, elf, name, steps, seconds=4.0, need=0):
+    """run.py with the steps; on a stall (EMU STALL / HOST TIMEOUT) or fewer than `need` complete probes the run is
+    repeated once. Returns (out dir, then_out text)."""
     emu = RADIO[radio]["emu"]
     d = os.path.join(emu, "out", name)
     if os.path.isdir(d):
@@ -64,9 +66,43 @@ def run(radio, elf, name, steps, seconds=4.0):
         args.append("--cfw")
     for s in steps:
         args += ["--then", s]
-    subprocess.call(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=os.path.dirname(emu))
-    p = os.path.join(d, "then_out.txt")
-    return d, (open(p).read() if os.path.exists(p) else "")
+    for attempt in (1, 2):
+        for f in ("then_out.txt", "console.txt"):            # no stale result / stall mark from an earlier run
+            if os.path.exists(os.path.join(d, f)):
+                os.remove(os.path.join(d, f))
+        subprocess.call(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=os.path.dirname(emu))
+        p = os.path.join(d, "then_out.txt")
+        text = open(p).read() if os.path.exists(p) else ""
+        bad = stalled(d) or (need and len(parse_probes(text)) < need)
+        if not bad:
+            break
+        why = "EMU STALL" if stalled(d) else "%d of %d probes" % (len(parse_probes(text)), need)
+        if attempt == 1:
+            print("%s: %s, running it again" % (name, why), file=sys.stderr)
+        else:
+            print("%s: %s again, giving up on this run (see %s/console.txt)" % (name, why, d), file=sys.stderr)
+    return d, text
+
+
+def stalled(d):
+    """run.py's stall watchdog fired (Renode monitor hung) or the host timeout hit"""
+    c = os.path.join(d, "console.txt")
+    if not os.path.exists(c):
+        return False
+    t = open(c, errors="replace").read()[-400:]
+    return "EMU STALL" in t or "HOST TIMEOUT" in t
+
+
+class EmuError(RuntimeError):
+    pass
+
+
+def need_probes(text, n, name):
+    """parse_probes, but raise EmuError (clear message, no traceback in callers that catch it) when short"""
+    pr = parse_probes(text)
+    if len(pr) < n:
+        raise EmuError("%s: %d of %d complete probes after a retry (emulator stalled or run cut short)" % (name, len(pr), n))
+    return pr
 
 
 def parse_probes(text):
@@ -77,15 +113,25 @@ def parse_probes(text):
     while i < len(lines):
         l = lines[i]
         if l.startswith("> cpu ExecutedInstructions"):
-            cur = {"instr": int(lines[i + 1].strip(), 16), "perf": []}
+            try:
+                cur = {"instr": int(lines[i + 1].strip(), 16), "perf": []}
+            except (IndexError, ValueError):
+                cur = None
+                i += 1
+                continue
             out.append(cur)
         elif l.startswith("> machine ElapsedVirtualTime") and cur is not None:
-            m = re.search(r"Elapsed Virtual Time: (\d+):(\d+):([\d.]+)", lines[i + 1])
+            m = re.search(r"Elapsed Virtual Time: (\d+):(\d+):([\d.]+)", lines[i + 1] if i + 1 < len(lines) else "")
             if m:
                 cur["vt"] = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
         elif l.startswith("> sysbus ReadDoubleWord") and cur is not None:
-            cur["perf"].append(int(lines[i + 1].strip(), 16))
+            try:
+                cur["perf"].append(int(lines[i + 1].strip(), 16))
+            except (IndexError, ValueError):
+                cur = None
         i += 1
+    # a probe cut short (monitor hung mid-probe, run killed) lacks counters: drop it, never half-fill the dict
+    out = [c for c in out if "vt" in c and len(c["perf"]) >= len(PERF_FIELDS)]
     for c in out:
         c["perf"] = dict(zip(PERF_FIELDS, c["perf"]))
     return out
@@ -122,7 +168,7 @@ def measure(radio, elf, mode, tag, syms):
     stT += ["0.5|shot"] + P() + ["1.0|shot"] + P()                              # RX idle on the channel
     stT += ["0|pwm AutoCapture false", "0|pwm Capture @%s" % cap, '0|board Set "%s" false' % RADIO[radio]["ptt"], "0.6|shot"] + P()
     stT += ["1.0|shot"] + P() + ['0|board Set "%s" true' % RADIO[radio]["ptt"], "0.5|shot", "0|pwm CaptureStop"]
-    _, tT = run(radio, elf, nameT, stT)
+    _, tT = run(radio, elf, nameT, stT, need=5)
     m = re.search(r"> cpu PerformanceInMips\n0x([0-9A-Fa-f]+)", tT)
     mips = int(m.group(1), 16) if m else 100
     pr = parse_probes(tT)
@@ -148,10 +194,17 @@ def measure(radio, elf, mode, tag, syms):
     nameR = "opt_%s_%s%s_R" % (radio, mode, tag)
     stR = keys(ch) + ["0|rf0 SignalHere -70", "0|analog Stream @%s %d" % (cap, int(round(fs))), "0.5|shot"] + P()
     stR += ["1.0|shot"] + P()
-    _, tR = run(radio, elf, nameR, stR)
+    _, tR = run(radio, elf, nameR, stR, need=2)
     pr = parse_probes(tR)
     res["rx"] = window(pr[0], pr[1], mips) if len(pr) >= 2 else None
     return res
+
+
+def safe_measure(radio, elf, mode, tag, syms):
+    try:
+        return measure(radio, elf, mode, tag, syms)
+    except (EmuError, KeyError, TypeError) as e:
+        return {"mode": mode, "radio": radio, "error": "emulator run failed: %s" % e}
 
 
 def main():
@@ -169,7 +222,7 @@ def main():
         raise SystemExit("ELF lacks g_perf (hal/perf.h)")
     modes = a.modes.split(",")
     with cf.ThreadPoolExecutor(a.j) as ex:
-        rows = list(ex.map(lambda m: measure(a.radio, elf, m, a.tag, syms), modes))
+        rows = list(ex.map(lambda m: safe_measure(a.radio, elf, m, a.tag, syms), modes))
     print("| mode | RX idle % | TX work % | RX % | boot ms | switch ms | UI max ms |")
     print("|---|---|---|---|---|---|---|")
     f = lambda w: ("%.1f" % w["cpu_pct"]) if w else "-"

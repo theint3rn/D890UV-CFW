@@ -33,5 +33,7 @@ void c2fft(c2fft_cfg cfg, const COMP *in, COMP *out);          /* in == out allo
 void c2fft_inplace(c2fft_cfg cfg, COMP *io);
 void c2fftr(c2fftr_cfg cfg, const float *in, COMP *out);       /* forward, N/2 + 1 bins */
 void c2fftri(c2fftr_cfg cfg, const COMP *in, float *out);      /* inverse, N real */
+/* real forward, N = C2FFT_NMAX, of x[0 .. L-1] and zeros after: N/2 + 1 bins as c2fftr (CFW_C2_FAST, LPC spectra) */
+void c2fftr_lpc(const float *x, int L, COMP *out);
 
 #endif

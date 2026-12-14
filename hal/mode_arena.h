@@ -9,6 +9,8 @@
  *             Codec 2 pool (section .bss.arena_c2 here, handed out by voice_c2_pool()). One codec at a time; hal/voice.c
  *             calls arena_voc_use() before every codec call, which zeroes V when the owner changes (the codecs rebuild
  *             their lazily made tables; voice.c re-inits sine / IMBE state when told the slot is new).
+ *   ARENA_V_FMHIST: in FM no vocoder runs; hal/dsp_backend.c keeps the quiet-gate history rings there (section
+ *             .bss.arena_fmh), claimed only while the gate is closed, dropped when another owner takes the slot.
  *   arena_release(): leaving digital mode (FM, power save): P and V zeroed, no owner.
  *
  * Linker: _sarena_p/_earena_p, _sarena_v/_earena_v (ld OVERLAY blocks, both radios). tools/arena_check.py fails the
@@ -19,7 +21,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-typedef enum { ARENA_V_NONE = 0, ARENA_V_SINE, ARENA_V_IMBE, ARENA_V_C2 } arena_voc_t;
+typedef enum { ARENA_V_NONE = 0, ARENA_V_SINE, ARENA_V_IMBE, ARENA_V_C2, ARENA_V_FMHIST } arena_voc_t;
 
 typedef struct {
     uint32_t switches;          /* P/V hand-overs since boot */

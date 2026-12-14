@@ -38,6 +38,9 @@
 #include "defines.h"
 #include "kiss_fft.h"
 #include "sine.h"
+#if defined(CFW_C2_FAST) /* CFW_C2_FAST */
+#include "c2_fastmath.h"
+#endif
 
 /*---------------------------------------------------------------------------*\
 
@@ -182,6 +185,14 @@ void phase_synth_zero_order(
   for (m = 1; m <= model->L; m++) {
     /* generate excitation */
 
+#if defined(CFW_C2_FAST) /* CFW_C2_FAST: polynomial sin / cos / atan2 (c2_fastmath.h), same arguments */
+    if (model->voiced) {
+      c2_sincosf(ex_phase[0] * m, &Ex[m].imag, &Ex[m].real);
+    } else {
+      float phi = TWO_PI * (float)codec2_rand() / CODEC2_RAND_MAX;
+      c2_sincosf(phi, &Ex[m].imag, &Ex[m].real);
+    }
+#else
     if (model->voiced) {
       Ex[m].real = cosf(ex_phase[0] * m);
       Ex[m].imag = sinf(ex_phase[0] * m);
@@ -194,6 +205,7 @@ void phase_synth_zero_order(
       Ex[m].real = cosf(phi);
       Ex[m].imag = sinf(phi);
     }
+#endif
 
     /* filter using LPC filter */
 
@@ -202,7 +214,11 @@ void phase_synth_zero_order(
 
     /* modify sinusoidal phase */
 
+#if defined(CFW_C2_FAST) /* CFW_C2_FAST */
+    new_phi = c2_atan2f(A_[m].imag, A_[m].real + 1E-12);
+#else
     new_phi = atan2f(A_[m].imag, A_[m].real + 1E-12);
+#endif
     model->phi[m] = new_phi;
   }
 }

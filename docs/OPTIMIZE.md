@@ -682,6 +682,78 @@ toggled on one run. What brought it down:
 Full `gate_test.py` on the POCSAG ELFs (8 levels, late -108 / -116, 4 seeds): D890 PASS; D168 identical cell for cell
 to the pre-POCSAG run (same DMR -112 dBm start-phase FAIL, 11 / 9, see "DMR first-sync acquisition").
 
+## Emulator watchdog, M17 RX, FM squelch gate (2026-12-13)
+
+Both radios. CPU = opt_perf instruction-count windows in the emulator; "before" = ELFs from just before this work,
+"after" = final ELFs (same tree otherwise).
+
+| mode | D890 RX before | after | D168 RX before | after |
+|---|---|---|---|---|
+| fm (RX idle) | 6.6 | 5.7 | 6.3 | 5.3 |
+| fm (RX, page) | 8.0 | 7.1 | 7.7 | 6.7 |
+| m17 RX | 40.8 | 26.6 | 41.0 | 26.6 |
+| dmr / nxdn / nxdn96 RX | 21.8 / 13.6 / 20.2 | 21.5 / 13.3 / 20.0 | 21.9 / 13.4 / 20.6 | 21.6 / 13.1 / 20.3 |
+| p25 / p25p2 / dstar / ysf RX | 16.3 / 12.5 / 14.4 / 15.2 | 16.4 / 12.6 / 14.4 / 15.3 | 16.6 / 12.8 / 14.4 / 15.4 | 16.7 / 12.8 / 14.4 / 15.5 |
+
+TX work, idle in digital modes, boot, mode switch and UI frame times are unchanged (identical numbers).
+
+**1. Test tooling.** `emu/run.py` (both radios) has a stall watchdog next to the wall-clock limit: no new output
+(files or console) and Renode below 10 % of one core for `--stall` s (default 60, 0 = off) stops the run with
+`EMU STALL: ...` (exit 3, like `HOST TIMEOUT`, but a separate message; a host sleep restarts the count).
+`opt_perf.parse_probes` drops truncated probe lines; `opt_perf.run(..., need=N)` retries once on a stall or on fewer
+than N probes and then fails with a clear message (`EmuError`). `pocsag_test.py` uses the same path. Nothing about
+what is measured changed: opt_perf on the old ELFs gives the same table and JSON as before. Unit test:
+`tools/emu_watchdog_test.py` (truncated probes, stall and no-stall cases for both run.py).
+
+**2. M17 RX (40.8 % -> 26.6 %).** Profile of the M17 RX window before (D890, % of all instructions): Codec 2
+`lpc_post_filter` 10.2 incl. (of that `powf` 6.3), Viterbi 6.1, `mf_at` 4.9, Codec 2 FFTs ~8, `sync_check` 2.7,
+sin/cos/atan2 ~2.9, UI 1.9. Changes:
+
+* Codec 2 `CFW_C2_FAST` (voc/codec2/c2_fastmath.h): polynomial `powf` (log2/exp2), `sincosf` (Cody-Waite
+  reduction), `atan2f`, no `floorf` libcall. Used in `lpc_post_filter`, `phase.c` and `sine.c`.
+* `c2fftr_lpc`: the LPC spectra (`lpc_post_filter`, `aks_to_M2`) evaluate an 11-tap polynomial on 256 bins; this
+  is done with even/odd Horner per bin pair instead of a 512-point real FFT of a mostly-zero buffer.
+  `test_c2_fft` checks it against the FFT for 0-17 taps.
+* Result: Codec 2 decode 373 k -> 191 k cycles per 3200 frame (bench), 744 k -> 381 k for 1600. Not bit-exact;
+  codec2 vectors pass (3200: SNR 59.1 dB, max error 19, limits 50 dB / 32; 1600: 69.8 dB / 1); encoder output
+  100 % identical.
+* M17 Viterbi in butterfly form (`m17_vit_out[32]` table; the INF-aware loop only for the first 4 steps). Decisions
+  are identical: `test_m17` compares it with the old implementation on 3000 random punctured/noisy cases.
+* `mf_at` (dsp_demod.c) unrolled 4x with the same summation order: bit-exact, dsp tables unchanged.
+
+**3. FM squelch gate.** `fm_rx_poll` now sums the 6:1 decimator in integers (exact, bit-exact floats out), and
+while `g_dspb_fm_quiet` is set (squelch closed, no carrier, channel not a pager channel; set by `radio.c` every
+100 ms) it skips the FM audio, APRS, signalling, tone and POCSAG work. The taps' input goes into 256 ms int16 history
+rings (8 kHz and 16 kHz) that are replayed when the gate opens, so the start of a burst is not lost. The rings sit in
+the mode arena's vocoder slot (`ARENA_V_FMHIST`, unused in FM), so they cost no RAM. FM audio, CTCSS/DCS, scan and
+RSSI / carrier display are unchanged (they run outside the gate or before it).
+
+| FM window (fm_cpu.py) | D890 before | after | D168 before | after |
+|---|---|---|---|---|
+| squelch off, idle | 6.61 | 5.69 | 6.26 | 5.23 |
+| squelch off, page | 8.04 | 7.13 | 7.72 | 6.69 |
+| squelch 3, idle (gate shut) | 6.61 | 3.04 | 6.26 | 2.58 |
+| squelch 3, page | 8.04 | 7.13 | 7.72 | 6.69 |
+| pager channel, squelch 3, idle | 6.61 | 5.70 | 6.27 | 5.24 |
+
+POCSAG decision: pager-flag channels are never gated (decode down to -128 dBm with squelch closed, unchanged).
+Normal channels gate POCSAG with the squelch: pages above the squelch decode at all rates (512/1200/2400) thanks to
+the history replay; pages below the squelch are not decoded there (POCSAG.md). `pocsag_test.py` has a "Squelch on"
+section for this. Emulator note: on the D168 the emulator RSSI scale puts the squelch thresholds near -55 dBm, so its
+squelch-on cases use -40 dBm. The emulator codeplug ships with squelch Off; the tests set it to 3.
+
+**Size.** Changed objects add about +3.9 KB flash per radio; RAM +0 (rings in the arena; D168 base keeps 77,400 B
+free, EMU+DEBUG 69,816 B). All 22 builds 0 warnings.
+
+**Tests (final ELFs, both radios).** dsp test, test-libs, watchdog test, opt_perf all modes, pocsag_test, sql, APRS
+RX, signalling (29/29), stockfx, features, theme (boot + cps), arena stress, M17 options, txrx_loop matrix: PASS.
+Codec 2 vectors and `test_m17` (182 checks) PASS. gate_test (8 levels, late -108 / -116, 4 seeds): D890 PASS; D168
+same DMR -112 dBm start-phase FAIL as before (11 / 9, every gated run opened; see "DMR first-sync acquisition").
+pager_test 47/48 on both radios: "ring: list shows 32 + 2 rows" fails (pager list UI, in progress in the UI
+work). The pre-change ELF fails the same check as well, so the cause is not these changes.
+`test_m17` has an old order-dependent GNSS check (struct padding compared with memcmp); the new Viterbi test runs
+last so it does not trip it.
+
 ## Not done / ideas left
 
 * LCD writes by DMA: the 8080 bus is bit-banged on GPIO pins shared with the keypad rows (PE7-PE14), and there is no

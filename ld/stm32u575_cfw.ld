@@ -70,6 +70,7 @@ SECTIONS
     .av_sine  { *voc_sine.o(.bss .bss.*) }
     .av_imbe  { *voc_imbe.o(.bss .bss.*) *imbe_enc.o(.bss .bss.*) *imbe_dec.o(.bss .bss.*) }
     .av_c2    { *(.bss.arena_c2) }
+    .av_fmh   { *(.bss.arena_fmh) }      /* FM quiet-gate history (hal/dsp_backend.c), ARENA_V_FMHIST */
   } > RAM
   .arena_v_end (NOLOAD) : { . = ALIGN(4); _earena_v = .; } > RAM
 

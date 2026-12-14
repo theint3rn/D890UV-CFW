@@ -7,6 +7,7 @@
 #include "stockdlg.h"
 #include "stockfx.h"
 #include "theme.h"
+#include "pager.h"
 
 /* board key names for the six key slots (D168UV: PF1/PF2 post KEY_P1/KEY_P2, no PF3) */
 #ifndef CFW_KEY_SLOT_NAMES
@@ -138,13 +139,16 @@ void rset_set_edits(const cp_edit_t *list, int n)
 
 int rset_edits(const cp_edit_t **list) { *list = s_ed; return s_ned; }
 bool rset_in_codeplug(void) { return s_journal; }
-bool rset_dirty(void) { return s_dirty; }
+bool rset_dirty(void) { return s_dirty || pager_dirty(); }
 
 bool rset_save(void)
 {
-    if(!s_dirty) { return true; }
+    bool pd = pager_dirty();
+    if(!s_dirty && !pd) { return true; }
     if(!s_journal) { return false; }
-    if(cfwcp_journal_write(s_ed, s_ned)) { s_dirty = false; return true; }
+    cp_pager_t *rec = pager_rec_buf();       /* pager settings edited in the radio -> journal entry 0xE3 */
+    if(pd) { pager_to_record(rec); }
+    if(cfwcp_journal_write_pager(s_ed, s_ned, pd ? rec : NULL)) { s_dirty = false; pager_saved(); return true; }
     return false;
 }
 
@@ -197,6 +201,25 @@ void rset_set_channel_power(int ch, uint8_t power)
     uint8_t cur;
     if(rset_channel_power(ch, &cur) && cur == power) { return; }
     upsert(CP_JT_CHANNEL, CP_CH_POWER, (uint16_t)ch, power & 3u);
+}
+
+/* pager channel option (Channel settings > Pager): journal 0xE2 col 1, like the TX power */
+bool rset_channel_pager(int ch, bool *on)
+{
+    for(int i = 0; i < s_ned; i++) {
+        if(s_ed[i].table == CP_JT_CHANNEL && s_ed[i].col == CP_CH_PAGER && s_ed[i].row == ch) {
+            *on = dec(s_ed[i].text) == 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+void rset_set_channel_pager(int ch, bool on)
+{
+    bool cur;
+    if(rset_channel_pager(ch, &cur) && cur == on) { return; }
+    upsert(CP_JT_CHANNEL, CP_CH_PAGER, (uint16_t)ch, on ? 1u : 0u);
 }
 
 /* encryption (privacy keys): cfw settings flag b4, radio edit = journal 0xE0 col 6 */

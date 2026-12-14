@@ -247,7 +247,8 @@ void cfwcp_apply_pager(void)
 #ifdef CFWCP_HAVE_PAGER
     pager_cfg_t cfg;
     memset(&cfg, 0, sizeof cfg);                               /* defaults: show all, polarity auto, no RICs */
-    const cp_pager_t *p = cfwcp_valid() ? cfwcp_pager() : NULL;
+    cp_pager_t *jp = pager_rec_buf();                          /* pager settings edited in the radio (journal) */
+    const cp_pager_t *p = cfwcp_valid() ? (cfwcp_journal_pager(jp) ? jp : cfwcp_pager()) : NULL;
     if(p) {
         cfg.show = p->show <= 1u ? p->show : 0u;
         cfg.polarity = p->polarity <= 2u ? p->polarity : 0u;
@@ -378,6 +379,7 @@ int cfwcp_journal_read(cp_edit_t *out, int max)
         const uint8_t *e = s_stock + p;
         uint16_t len = (uint16_t)(e[4] | e[5] << 8);
         if(e[0] == 0 || e[0] == CP_JT_CRCFIX || p + 6u + len > s_nstock) { break; }
+        if(e[0] == CP_JT_PAGER) { p += 6u + len; continue; }      /* binary record: cfwcp_journal_pager() */
         cp_edit_t *o = &out[n++];
         o->table = e[0]; o->col = e[1]; o->row = (uint16_t)(e[2] | e[3] << 8);
         int k = len < sizeof o->text - 1 ? len : (int)sizeof o->text - 1;
@@ -386,6 +388,30 @@ int cfwcp_journal_read(cp_edit_t *out, int max)
         p += 6u + len;
     }
     return (int)n;
+}
+
+/* offset (in section 10) of the pager record in the journal, 0 = none; the last one wins */
+static uint32_t journal_pager_at(void)
+{
+    if(!cfwcp_valid() || !s_stock) { return 0; }
+    uint32_t p = journal_start(), at = 0;
+    if(p + 6 > s_nstock || s_stock[p] != CP_JT_MARK) { return 0; }
+    for(p += 6; p + 6 <= s_nstock; ) {
+        const uint8_t *e = s_stock + p;
+        uint16_t len = (uint16_t)(e[4] | e[5] << 8);
+        if(e[0] == 0 || e[0] == CP_JT_CRCFIX || p + 6u + len > s_nstock) { break; }
+        if(e[0] == CP_JT_PAGER && e[1] == 0 && len == sizeof(cp_pager_t)) { at = p + 6u; }
+        p += 6u + len;
+    }
+    return at;
+}
+
+bool cfwcp_journal_pager(cp_pager_t *out)
+{
+    uint32_t at = journal_pager_at();
+    if(!at || s_stock[at] != CP_PAGER_VERSION) { return false; }
+    if(out) { memcpy(out, s_stock + at, sizeof *out); }   /* not aligned in the journal */
+    return true;
 }
 
 /* CRC-32 one bit backwards (inverse of c = (c >> 1) ^ (POLY & -(c & 1))) */
@@ -499,9 +525,13 @@ bool cfwcp_recover(void)
     return false;
 }
 
-bool cfwcp_journal_write(const cp_edit_t *e, int n)
+bool cfwcp_journal_write(const cp_edit_t *e, int n) { return cfwcp_journal_write_pager(e, n, NULL); }
+
+bool cfwcp_journal_write_pager(const cp_edit_t *e, int n, const cp_pager_t *pg)
 {
     if(!cfwcp_write_allowed() || !cfwcp_valid() || !s_stock) { return false; }
+    uint32_t pat = pg ? 0 : journal_pager_at();            /* keep the pager record already in the journal */
+    const uint8_t *pgb = pg ? (const uint8_t *)pg : pat ? s_stock + pat : NULL;
     const uint8_t *base = (const uint8_t *)(uintptr_t)CFWCP_BASE;
     uint32_t total = HDR->total_len, crc = HDR->crc;
     uint32_t js = journal_start();
@@ -519,6 +549,14 @@ bool cfwcp_journal_write(const cp_edit_t *e, int n)
         s_jb[q + 2] = (uint8_t)e[i].row; s_jb[q + 3] = (uint8_t)(e[i].row >> 8);
         s_jb[q + 4] = (uint8_t)len; s_jb[q + 5] = 0;
         memcpy(&s_jb[q + 6], e[i].text, len);
+        q += 6u + len;
+    }
+    if(pgb) {                                      /* pager record (binary; read from flash before any rewrite) */
+        uint32_t len = sizeof(cp_pager_t);
+        if(q + 6u + len + 10u > jlen) { return false; }
+        s_jb[q] = CP_JT_PAGER; s_jb[q + 1] = 0; s_jb[q + 2] = 0; s_jb[q + 3] = 0;
+        s_jb[q + 4] = (uint8_t)len; s_jb[q + 5] = (uint8_t)(len >> 8);
+        memcpy(&s_jb[q + 6], pgb, len);
         q += 6u + len;
     }
     if(q + 10u > jlen) { return false; }
